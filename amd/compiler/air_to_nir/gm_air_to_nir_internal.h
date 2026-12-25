@@ -136,6 +136,7 @@ struct PointerRef {
     uint32_t tex_dim = 2;
     bool tex_array = false;
     bool tex_depth = false;
+    bool tex_signed = false;
     bool is_resource_array_ptr = false;
     uint32_t access = 1;
     uint32_t address_space = 1; // Metal address space of the buffer (1 = device, 2 = constant)
@@ -564,6 +565,7 @@ inline bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
             return a.local_var != nullptr && a.local_var == b.local_var &&
                    a.metal_index == b.metal_index;
         case PtrKind::ThreadgroupBuffer:
+            if (a.address_space == 4 && b.address_space == 4) return true;
             return a.shared_base == b.shared_base && a.dyn_shared_base == b.dyn_shared_base &&
                    a.shared_var == b.shared_var && a.metal_index == b.metal_index;
         case PtrKind::FuncConstGlobal:
@@ -1026,7 +1028,10 @@ private:
     bool is_wide_vector_type(uint32_t tid) const {
         if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
         const AirType &t = cur_mod_->types[tid];
-        if (t.kind != TypeKind::Vector || t.count <= 16u || t.count > 256u) return false;
+        if (t.kind != TypeKind::Vector || t.count == 0u || t.count > 256u) return false;
+        const bool valid_nir_w = (t.count == 1u || t.count == 2u || t.count == 3u ||
+                                  t.count == 4u || t.count == 8u || t.count == 16u);
+        if (valid_nir_w) return false;
         uint32_t enc = 1u, ebs = 32u;
         bool efp = false;
         return get_vec_info(t.elem_type, enc, ebs, efp) && enc == 1u;
@@ -1420,6 +1425,8 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
         bool is_cmat = false;
         bool has_ptr_tmpl = false;
         bool has_null_state = false;
+        bool has_const_off = false;
+        uint64_t const_off = 0;
         bool cmat_is_signed = false;
         nir_variable *var = nullptr;            // SSA value or Pointer byte_offset
         nir_variable *cmat_var = nullptr;       // set for hardware products; other matrices are a vec2 in var

@@ -789,6 +789,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") ||
             starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_") ||
+            starts_with(name, "air.block_read_texture_") ||
             starts_with(name, "air.write_texture_") ||
             starts_with(name, "air.atomic_fetch_") ||
             starts_with(name, "air.atomic_exchange_explicit_texture_") ||
@@ -1225,6 +1226,26 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = finish_bf16(nir_fmin(&b_, nir_fmin(&b_, fa0(), fa1()), fa2()));
             return true;
         }
+        if (starts_with(op, "air.min3.") && a0() && a1() && a2()) {
+            if (contains(op, ".s.")) {
+                out.ssa = nir_imin(&b_, nir_imin(&b_, a0(), a1()), a2());
+                return true;
+            }
+            if (contains(op, ".u.")) {
+                out.ssa = nir_umin(&b_, nir_umin(&b_, a0(), a1()), a2());
+                return true;
+            }
+        }
+        if (starts_with(op, "air.max3.") && a0() && a1() && a2()) {
+            if (contains(op, ".s.")) {
+                out.ssa = nir_imax(&b_, nir_imax(&b_, a0(), a1()), a2());
+                return true;
+            }
+            if (contains(op, ".u.")) {
+                out.ssa = nir_umax(&b_, nir_umax(&b_, a0(), a1()), a2());
+                return true;
+            }
+        }
         if (starts_with(op, "air.fmedian3.") && a0() && a1() && a2()) {
             nir_def *a = fa0(), *b = fa1(), *c = fa2();
             out.ssa = finish_bf16(nir_fmax(&b_, nir_fmin(&b_, a, b), nir_fmin(&b_, nir_fmax(&b_, a, b), c)));
@@ -1626,16 +1647,16 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(op, "air.min.u.") || starts_with(op, "llvm.umin.")) && a0() && a1()) {
             out.ssa = nir_umin(&b_, a0(), a1()); return true;
         }
-        if (starts_with(op, "llvm.uadd.sat.") && a0() && a1()) {
+        if ((starts_with(op, "llvm.uadd.sat.") || starts_with(op, "air.addsat.u.")) && a0() && a1()) {
             out.ssa = nir_uadd_sat(&b_, a0(), a1()); return true;
         }
-        if (starts_with(op, "llvm.usub.sat.") && a0() && a1()) {
+        if ((starts_with(op, "llvm.usub.sat.") || starts_with(op, "air.subsat.u.")) && a0() && a1()) {
             out.ssa = nir_usub_sat(&b_, a0(), a1()); return true;
         }
-        if (starts_with(op, "llvm.sadd.sat.") && a0() && a1()) {
+        if ((starts_with(op, "llvm.sadd.sat.") || starts_with(op, "air.addsat.s.")) && a0() && a1()) {
             out.ssa = nir_iadd_sat(&b_, a0(), a1()); return true;
         }
-        if (starts_with(op, "llvm.ssub.sat.") && a0() && a1()) {
+        if ((starts_with(op, "llvm.ssub.sat.") || starts_with(op, "air.subsat.s.")) && a0() && a1()) {
             out.ssa = nir_isub_sat(&b_, a0(), a1()); return true;
         }
         if ((starts_with(op, "air.abs.s.") || starts_with(op, "llvm.abs.")) && a0()) {
@@ -2164,24 +2185,33 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             out.ssa = op_is_bf16 ? finish_bf16(res) : res;
             return true;
         }
-        // 3. Subgroup shuffles & broadcasts
-        if ((starts_with(op, "air.simd_shuffle_and_fill_up.") ||
-             starts_with(op, "air.simd_shuffle_and_fill_down.")) &&
-            a0() && a1() && a2()) {
+        // 3. Subgroup & quad shuffles & broadcasts
+        auto emit_shuffle_and_fill = [&](bool is_down, bool is_quad) -> bool {
             meta_.uses_subgroups = true;
-            meta_.requires_simdgroup_32 = true;
-            nir_def *data = a0();
-            nir_def *fill = a1();
-            if (data->num_components != fill->num_components ||
-                data->bit_size != fill->bit_size) {
+            if (!is_quad) meta_.requires_simdgroup_32 = true;
+            nir_def *data_v = a0();
+            nir_def *fill_v = a1();
+            if (data_v->num_components != fill_v->num_components ||
+                data_v->bit_size != fill_v->bit_size) {
                 return fail(GM_AIR_ERR_INVALID_ARGUMENT,
                             name + " data/fill type mismatch");
             }
-            const bool is_down = starts_with(op, "air.simd_shuffle_and_fill_down.");
             nir_def *delta = as_u32(args[2].ssa);
+            nir_def *max_width = is_quad ? nir_imm_int(&b_, 4) : nir_load_subgroup_size(&b_);
             nir_def *width = (args.size() >= 4 && args[3].ssa)
-                                 ? as_u32(args[3].ssa)
-                                 : nir_load_subgroup_size(&b_);
+                                 ? nir_umin(&b_, as_u32(args[3].ssa), max_width)
+                                 : max_width;
+            uint64_t kd = 0, kw = 0;
+            const bool has_kd = eval_const_u64(delta, kd);
+            const bool has_kw = eval_const_u64(width, kw);
+            if (has_kd && kd == 0u) {
+                out.ssa = data_v;
+                return true;
+            }
+            if (has_kd && has_kw && kw > 0u && kd >= kw) {
+                out.ssa = fill_v;
+                return true;
+            }
             nir_def *lane = nir_load_subgroup_invocation(&b_);
             nir_def *sub_local = nir_umod(&b_, lane, width);
             nir_def *sub_base = nir_isub(&b_, lane, sub_local);
@@ -2189,11 +2219,11 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *target_local = nullptr;
             nir_def *src_is_data = nullptr;
             if (is_down) {
-                // The wrapped tail lanes in each width chunk come from fill.
+                // Wrapped tail lanes in each width chunk read from fill.
                 src_is_data = nir_uge(&b_, sub_local, delta);
                 target_local = nir_umod(&b_, nir_iadd(&b_, sub_local, delta_mod), width);
             } else {
-                // The wrapped head lanes in each width chunk come from fill.
+                // Wrapped head lanes in each width chunk read from fill.
                 nir_def *delta_in_range = nir_ult(&b_, delta, width);
                 nir_def *data_room = nir_isub(&b_, width, delta);
                 src_is_data = nir_iand(&b_, delta_in_range,
@@ -2204,19 +2234,41 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *target_lane = nir_iadd(&b_, sub_base, target_local);
             auto lower_component = [&](nir_def *d, nir_def *f) -> nir_def * {
                 nir_def *src = nir_bcsel(&b_, src_is_data, d, f);
+                if (src->bit_size == 1u) {
+                    return nir_ine_imm(&b_, _nir_build_shuffle(&b_, nir_b2i16(&b_, src), target_lane), 0);
+                }
+                if (src->bit_size == 8u) {
+                    return nir_u2u8(&b_, _nir_build_shuffle(&b_, nir_u2u16(&b_, src), target_lane));
+                }
+                if (src->bit_size == 64u) {
+                    nir_def *lo = _nir_build_shuffle(&b_, nir_unpack_64_2x32_split_x(&b_, src), target_lane);
+                    nir_def *hi = _nir_build_shuffle(&b_, nir_unpack_64_2x32_split_y(&b_, src), target_lane);
+                    return nir_pack_64_2x32_split(&b_, lo, hi);
+                }
                 return _nir_build_shuffle(&b_, src, target_lane);
             };
-            if (data->num_components == 1) {
-                out.ssa = lower_component(data, fill);
+            const unsigned nc = std::min<unsigned>(data_v->num_components, 16u);
+            if (nc == 1u) {
+                out.ssa = lower_component(data_v, fill_v);
             } else {
                 nir_def *lanes[16];
-                const unsigned nc = std::min<unsigned>(data->num_components, 16u);
-                for (unsigned ci = 0; ci < nc; ++ci)
-                    lanes[ci] = lower_component(nir_channel(&b_, data, ci),
-                                                nir_channel(&b_, fill, ci));
+                for (unsigned ci = 0; ci < nc; ++ci) {
+                    lanes[ci] = lower_component(nir_channel(&b_, data_v, ci),
+                                                nir_channel(&b_, fill_v, ci));
+                }
                 out.ssa = nir_vec(&b_, lanes, nc);
             }
             return true;
+        };
+        if ((starts_with(op, "air.simd_shuffle_and_fill_up.") ||
+             starts_with(op, "air.simd_shuffle_and_fill_down.")) &&
+            a0() && a1() && a2()) {
+            return emit_shuffle_and_fill(starts_with(op, "air.simd_shuffle_and_fill_down."), false);
+        }
+        if ((starts_with(op, "air.quad_shuffle_and_fill_up.") ||
+             starts_with(op, "air.quad_shuffle_and_fill_down.")) &&
+            a0() && a1() && a2()) {
+            return emit_shuffle_and_fill(starts_with(op, "air.quad_shuffle_and_fill_down."), true);
         }
         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
             meta_.uses_subgroups = true;
@@ -2361,6 +2413,44 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if (starts_with(op, "air.get_simdgroup_size")) {
             meta_.uses_subgroups = true;
             out.ssa = cast_sysval_to_type(nir_load_subgroup_size(&b_), inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_thread_index_in_simdgroup")) {
+            meta_.uses_subgroups = true;
+            out.ssa = cast_sysval_to_type(nir_load_subgroup_invocation(&b_), inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_simdgroup_index_in_threadgroup")) {
+            meta_.uses_subgroups = true;
+            out.ssa = cast_sysval_to_type(nir_load_subgroup_id(&b_), inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_simdgroups_per_threadgroup")) {
+            meta_.uses_subgroups = true;
+            out.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_quadgroup_size")) {
+            meta_.uses_subgroups = true;
+            out.ssa = cast_sysval_to_type(nir_imm_int(&b_, 4), inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_thread_index_in_quadgroup")) {
+            meta_.uses_subgroups = true;
+            out.ssa = cast_sysval_to_type(nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_quadgroup_index_in_threadgroup")) {
+            meta_.uses_subgroups = true;
+            out.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 2), inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_quadgroups_per_threadgroup")) {
+            meta_.uses_subgroups = true;
+            nir_def *wgs = nir_load_workgroup_size(&b_);
+            nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, wgs, 0), nir_channel(&b_, wgs, 1)),
+                                  nir_channel(&b_, wgs, 2));
+            out.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), inst.type_id);
             return true;
         }
         // 5. Quad votes, ballot, elect, prefix scans, broadcast & shuffles

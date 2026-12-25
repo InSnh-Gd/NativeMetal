@@ -176,7 +176,7 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
         }
         if (c.kind == ValueKind::ConstDataSeq) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            if (t.kind == TypeKind::Vector && !is_wide_vector_type(c.type_id) && t.count > 0 && t.count <= 16) {
                 const AirType &et = cur_mod_->types[t.elem_type];
                 nir_def *lanes[16];
                 for (size_t i = 0; i < t.count; ++i) {
@@ -214,7 +214,7 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
         }
         if (c.kind == ValueKind::ConstAggregate) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            if (t.kind == TypeKind::Vector && !is_wide_vector_type(c.type_id) && t.count > 0 && t.count <= 16) {
                 nir_def *lanes[16];
                 for (size_t i = 0; i < t.count; ++i) {
                     AirVal ev = get_val(fn, empty_map_, i < c.elems.size() ? c.elems[i] : 0);

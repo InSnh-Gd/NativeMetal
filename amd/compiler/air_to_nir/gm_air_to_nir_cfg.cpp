@@ -592,7 +592,13 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                 if (dv.ptr.null_tex_cond || dv.ptr.is_null_tex || dv.ptr.kind == PtrKind::Invalid) {
                     ss.has_null_state = true;
                 }
-                nir_store_var(&b_, ss.var, dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
+                nir_def *bo_def = dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0);
+                uint64_t cbo = 0;
+                if (vid != 0u && cross_bb_spills.count(vid) && eval_const_u64(bo_def, cbo)) {
+                    ss.has_const_off = true;
+                    ss.const_off = cbo;
+                }
+                nir_store_var(&b_, ss.var, bo_def, 1);
                 if (ss.global_va_var) {
                     if (dv.ptr.kind == PtrKind::GlobalAddr) {
                         nir_store_var(&b_, ss.global_va_var, effective_global_va(dv.ptr), 1);
@@ -696,6 +702,8 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                 if (out_av.ptr.kind == PtrKind::GlobalAddr && ss.global_va_var) {
                     out_av.ptr.global_va = nir_load_var(&b_, ss.global_va_var);
                     out_av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                } else if (ss.has_const_off && vid != 0u && cross_bb_spills.count(vid)) {
+                    out_av.ptr.byte_offset = nir_imm_int(&b_, static_cast<int>(ss.const_off));
                 } else {
                     out_av.ptr.byte_offset = nir_load_var(&b_, ss.var);
                 }
@@ -708,7 +716,8 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
                         value = node < ss.tree_vars.size() ? nir_load_var(&b_, ss.tree_vars[node]) : nullptr;
                         ++node;
                     });
-                } else if (ss.null_tex_var && (ss.has_null_state || out_av.ptr.kind == PtrKind::Texture)) {
+                } else if (ss.null_tex_var && (ss.has_null_state || out_av.ptr.kind == PtrKind::Texture ||
+                                               (out_av.ptr.kind == PtrKind::ThreadgroupBuffer && out_av.ptr.address_space == 4))) {
                     out_av.ptr.null_tex_cond = nir_load_var(&b_, ss.null_tex_var);
                 }
                 return true;

@@ -406,7 +406,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             out.is_agg = true;
             const AirType &at = cur_mod_->types[res_tid];
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
-            const uint32_t eal = cur_mod_->type_align_bytes(at.elem_type);
+            const uint32_t eal = (at.kind == TypeKind::Vector) ? 1u : cur_mod_->type_align_bytes(at.elem_type);
             const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count); ++ei) {
                 PointerRef ep = ptr;
@@ -1023,7 +1023,19 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             idx.base = 0;
             idx.align_mul = eff_align;
             idx.align_offset = 0;
-            nir_def *v = _nir_build_load_shared(&b_, nc, load_bs, sh_off, idx);
+            nir_def *v = nullptr;
+            if (ptr.address_space == 4 && ptr.null_tex_cond) {
+                bool const_oob = false;
+                if (eval_const_bool(ptr.null_tex_cond, const_oob)) {
+                    v = const_oob ? nir_imm_zero(&b_, nc, load_bs)
+                                  : _nir_build_load_shared(&b_, nc, load_bs, sh_off, idx);
+                } else {
+                    v = _nir_build_load_shared(&b_, nc, load_bs, sh_off, idx);
+                    v = nir_bcsel(&b_, ptr.null_tex_cond, nir_imm_zero(&b_, nc, load_bs), v);
+                }
+            } else {
+                v = _nir_build_load_shared(&b_, nc, load_bs, sh_off, idx);
+            }
             if (is_half_mem && !opts_.allow_fp16) v = nir_f2f32(&b_, v);
             else if (bs == 1) v = nir_i2b(&b_, v);
             out.ssa = v;
@@ -1040,12 +1052,24 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
+                if (ptr.null_tex_cond && !chosen.null_tex_cond &&
+                    chosen.kind == PtrKind::ThreadgroupBuffer && chosen.address_space == 4) {
+                    chosen.null_tex_cond = ptr.null_tex_cond;
+                }
                 return lower_load(chosen, res_tid, align, out, 0u, extra_access);
             }
             const bool t_dead = ptr_tree_is_dead_or_null(*ptr.sel_true);
             const bool f_dead = ptr_tree_is_dead_or_null(*ptr.sel_false);
             PointerRef tp = *ptr.sel_true;
             PointerRef fp_p = *ptr.sel_false;
+            if (ptr.null_tex_cond) {
+                if (!tp.null_tex_cond && tp.kind == PtrKind::ThreadgroupBuffer && tp.address_space == 4) {
+                    tp.null_tex_cond = ptr.null_tex_cond;
+                }
+                if (!fp_p.null_tex_cond && fp_p.kind == PtrKind::ThreadgroupBuffer && fp_p.address_space == 4) {
+                    fp_p.null_tex_cond = ptr.null_tex_cond;
+                }
+            }
             const bool t_ok = !t_dead && can_scalar_load_from_ptr(tp);
             const bool f_ok = !f_dead && can_scalar_load_from_ptr(fp_p);
             if (!t_ok && !f_ok) {
@@ -1152,6 +1176,23 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             return true;
         }
+        if (ptr.kind == PtrKind::ThreadgroupBuffer && ptr.address_space == 4 && ptr.null_tex_cond) {
+            bool const_oob = false;
+            if (eval_const_bool(ptr.null_tex_cond, const_oob)) {
+                if (const_oob) return true;
+                PointerRef p2 = ptr;
+                p2.null_tex_cond = nullptr;
+                return lower_store(p2, val, align, extra_access);
+            }
+            PointerRef p2 = ptr;
+            p2.null_tex_cond = nullptr;
+            ++dynamic_cf_depth_;
+            nir_if *nif = nir_push_if(&b_, nir_inot(&b_, ptr.null_tex_cond));
+            const bool ok = lower_store(p2, val, align, extra_access);
+            nir_pop_if(&b_, nif);
+            --dynamic_cf_depth_;
+            return ok;
+        }
         const auto matrices = matrix_arrays_.find(ptr.local_var);
         const bool to_matrices = ptr.kind == PtrKind::LocalAlloca && matrices != matrix_arrays_.end();
         if (val.is_cmat || (to_matrices && is_simd_matrix_type(val.type_id))) {
@@ -1206,7 +1247,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             (cur_mod_->types[val.type_id].kind == TypeKind::Array || is_wide_vector_type(val.type_id))) {
             const AirType &at = cur_mod_->types[val.type_id];
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
-            const uint32_t eal = cur_mod_->type_align_bytes(at.elem_type);
+            const uint32_t eal = (at.kind == TypeKind::Vector) ? 1u : cur_mod_->type_align_bytes(at.elem_type);
             const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count) && ei < val.agg.size(); ++ei) {
                 PointerRef ep = ptr;
@@ -1502,6 +1543,10 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
+                if (ptr.null_tex_cond && !chosen.null_tex_cond &&
+                    chosen.kind == PtrKind::ThreadgroupBuffer && chosen.address_space == 4) {
+                    chosen.null_tex_cond = ptr.null_tex_cond;
+                }
                 return lower_store(chosen, val, align, extra_access);
             }
             const bool t_writable = ptr_tree_has_writable_leaf(*ptr.sel_true);
@@ -1515,6 +1560,14 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             PointerRef fp_p = *ptr.sel_false;
             tp.byte_offset = off;
             fp_p.byte_offset = off;
+            if (ptr.null_tex_cond) {
+                if (!tp.null_tex_cond && tp.kind == PtrKind::ThreadgroupBuffer && tp.address_space == 4) {
+                    tp.null_tex_cond = ptr.null_tex_cond;
+                }
+                if (!fp_p.null_tex_cond && fp_p.kind == PtrKind::ThreadgroupBuffer && fp_p.address_space == 4) {
+                    fp_p.null_tex_cond = ptr.null_tex_cond;
+                }
+            }
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
             bool ok = true;

@@ -823,7 +823,11 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
       } else if (ep.func_name == "coh_atomic_kernel" || ep.func_name == "tex_coherence_1d_kernel" ||
                  ep.func_name == "math_edge_cases_kernel" || ep.func_name == "quad_and_int_ops_kernel" ||
                  ep.func_name == "is_uniform_assume_only_kernel" ||
-                 ep.func_name == "bf16_extended_math_kernel") {
+                 ep.func_name == "bf16_extended_math_kernel" ||
+                 ep.func_name == "quad_fill_and_int_intrinsics_kernel" ||
+                 ep.func_name == "block_read_texture_2d_kernel" ||
+                 ep.func_name == "imageblock_wrapper_array_oob_kernel" ||
+                 ep.func_name == "non_nir_wide_vec10_kernel") {
          lopts.local_size_override[0] = 64u;
          lopts.local_size_override[1] = 1u;
          lopts.local_size_override[2] = 1u;
@@ -836,7 +840,7 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
       unsigned texel_fetches = 0, texel_fetches_ms = 0, cube_loads = 0, by_six = 0;
       unsigned coh_loads = 0, coh_stores = 0, coh_atomics = 0;
       unsigned rel_barriers = 0, acq_barriers = 0;
-      unsigned coh_img_stores = 0, coh_sparse_img_loads = 0, int_img_stores = 0;
+      unsigned coh_img_stores = 0, coh_sparse_img_loads = 0, int_img_stores = 0, sint_img_stores = 0;
       unsigned txf_1d_offset_lod0 = 0, unpack_f16_ops = 0;
       unsigned fb_signed_int_2d = 0, ms_num_samples_bad = 0;
       unsigned fround_even_ops = 0, ftrunc_ops = 0, f2f32_ops = 0, feq_ops = 0;
@@ -932,6 +936,9 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                      if (nir_intrinsic_src_type(intr) == nir_type_uint32 &&
                          (nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u)
                         ++int_img_stores;
+                     if (nir_intrinsic_src_type(intr) == nir_type_int32 &&
+                         (nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u)
+                        ++sint_img_stores;
                   }
                   if (op == nir_intrinsic_bindless_image_sparse_load &&
                       nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
@@ -1105,11 +1112,44 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                       has_exp_target(pipe.vs.disasm, "prim"),
                   ("void_noop_vs must disable NGG culling and emit valid NGG pos0/prim exports:\n" +
                    pipe.vs.disasm).c_str());
+      } else if (ep.func_name == "quad_fill_and_int_intrinsics_kernel") {
+         GM_CHECK(out.meta.uses_subgroups && out.meta.requires_simdgroup_32,
+                  "quad_shuffle_and_fill + subgroup/quad queries must set uses_subgroups and requires_simdgroup_32");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         aopts.requires_simdgroup_32 = true;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("quad_fill_and_int_intrinsics_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "block_read_texture_2d_kernel") {
+         GM_CHECK(texel_fetches == 6u,
+                  "block_read_texture_2d (2x2) + 2d_array (2x1) must lower to 6 txf instructions");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("block_read_texture_2d_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "imageblock_wrapper_array_oob_kernel") {
+         GM_CHECK(coh_img_stores == 2u && sint_img_stores == 1u && int_img_stores == 1u,
+                  "selected 2d_array char/uchar i8 imageblock_slice must emit 1 int32 + 1 uint32 coherent bindless_image_store");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("imageblock_wrapper_array_oob_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "non_nir_wide_vec10_kernel") {
+         GM_CHECK(stores >= 10u,
+                  "non-NIR-width <10 x float> vector store must decompose into 10 scalar stores");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("non_nir_wide_vec10_kernel ACO failed: " + ares.error).c_str());
       }
       ralloc_free(out.nir);
       ++seen;
    }
-   GM_CHECK(seen == 15u, "all binding regression entry points");
+   GM_CHECK(seen == 19u, "all binding regression entry points");
    return true;
 }
 

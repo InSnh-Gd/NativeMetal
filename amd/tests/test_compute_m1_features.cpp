@@ -1980,6 +1980,56 @@ test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
    return 0;
 }
 
+int
+test_undef_phi_cycle_opt(const struct radeon_info &rad_info,
+                         const nir_shader_compiler_options &nir_opts,
+                         const char *family_name)
+{
+   /* Construct a loop with a self-referential undef PHI + bcsel(cond, phi, undef) cycle
+    * so gm_mesa_opt_undef_phi_cycles must collapse the cycle before nir_opt_undef / ACO. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "undef_phi_cycle_cs");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *addr = nir_iadd(&b, nir_imm_int64(&b, 0x200000000ULL),
+                            nir_u2u64(&b, nir_ishl_imm(&b, gid, 2)));
+   nir_def *limit = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+
+   nir_variable *idx_var = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, idx_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc_var, nir_undef(&b, 1, 32), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, idx_var);
+   nir_if *brk_if = nir_push_if(&b, nir_uge(&b, i, limit));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, brk_if);
+
+   nir_def *sel_cond = nir_ine_imm(&b, nir_iand_imm(&b, i, 1), 0);
+   nir_def *next_undef = nir_bcsel(&b, sel_cond, nir_load_var(&b, acc_var), nir_undef(&b, 1, 32));
+   nir_store_var(&b, acc_var, next_undef, 1);
+   nir_store_var(&b, idx_var, nir_iadd_imm(&b, i, 1), 1);
+   nir_pop_loop(&b, loop);
+
+   nir_def *out_val = nir_bcsel(&b, nir_ine_imm(&b, limit, 0), nir_load_var(&b, acc_var), nir_imm_int(&b, 42));
+   nir_store_global(&b, out_val, nir_iadd_imm(&b, addr, 256), .write_mask = 1, .align_mul = 4);
+
+   gm_aco_compute_compile_options opts{};
+   opts.family = rad_info.family;
+   GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, opts);
+   ralloc_free(b.shader);
+   if (!res.ok || res.code.empty()) {
+      std::fprintf(stderr, "FAIL: %s undef_phi_cycle_cs compile failed: %s\n",
+                   family_name, res.error.c_str());
+      return 1;
+   }
+   std::printf("PASS [%s undef phi-cycle optimization before nir_opt_undef]\n", family_name);
+   return 0;
+}
+
 } // namespace
 
 int
@@ -2035,6 +2085,8 @@ main(int argc, char **argv)
       if (test_fp64_lower_doubles(rad_info, nir_opts, t.name) != 0)
          return 1;
       if (test_radv_gfx12_perf_pack(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_undef_phi_cycle_opt(rad_info, nir_opts, t.name) != 0)
          return 1;
    }
 

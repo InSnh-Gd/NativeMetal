@@ -70,7 +70,8 @@ void AirToNirLowerer::append_ptr_ref_sig(std::string &out, const PointerRef &p, 
             (p.is_null_tex ? 32ULL : 0ULL) |
             (p.is_null_or_dead_const ? 64ULL : 0ULL) |
             (p.is_constant_space ? 128ULL : 0ULL) |
-            (p.is_direct_ubo ? 256ULL : 0ULL);
+            (p.is_direct_ubo ? 256ULL : 0ULL) |
+            (p.tex_signed ? 512ULL : 0ULL);
         append_u64_sig(out, (flags << 40) | (static_cast<uint64_t>(p.access) << 20) | p.address_space);
         append_u64_sig(out, (static_cast<uint64_t>(p.fc_index) << 32) | p.shared_base);
         append_u64_sig(out, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p.local_var)));

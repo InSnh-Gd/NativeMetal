@@ -894,8 +894,9 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 const bool explicit_layout = (arg.type_name.find("layout_explicit") != std::string::npos);
                 const bool implicit_layout = (arg.type_name.find("layout_implicit") != std::string::npos);
                 const uint32_t eff_stride =
-                    arg.type_size ? arg.type_size
-                                  : (implicit_layout ? arg.type_align : 0u);
+                    explicit_layout
+                        ? (arg.type_size ? ((arg.type_size + 7u) & ~7u) : 0u)
+                        : (arg.type_size ? arg.type_size : (implicit_layout ? arg.type_align : 0u));
                 if ((!is_compute && !is_tile) || !opts_.bindless || imageblock_stride_ ||
                     !eff_stride || eff_stride > 32768 || arg.address_space > 4 ||
                     (is_compute && !explicit_layout && !implicit_layout)) {
@@ -907,10 +908,22 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 meta_.uses_bindless = true;
                 meta_.uses_shared_mem = true;
                 // air.imageblock_data / read / write / implicit load+store address this LDS imageblock.
-                av.is_ptr = true;
-                av.ptr.kind = PtrKind::ThreadgroupBuffer;
-                av.ptr.address_space = 4;
-                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                // When the LLVM entry parameter is wrapped in struct.metal::_imageblock_base
+                // ({ ptr addrspace(4) }), preserve the 1-field aggregate for extractvalue %0, 0.
+                AirVal ptr_val;
+                ptr_val.is_ptr = true;
+                ptr_val.ptr.kind = PtrKind::ThreadgroupBuffer;
+                ptr_val.ptr.address_space = 4;
+                ptr_val.ptr.byte_offset = nir_imm_int(&b_, 0);
+                if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Struct &&
+                    cur_mod_->types[tid].fields.size() == 1u) {
+                    ptr_val.type_id = cur_mod_->types[tid].fields[0];
+                    av.is_agg = true;
+                    av.agg.push_back(std::move(ptr_val));
+                } else {
+                    av.is_ptr = true;
+                    av.ptr = ptr_val.ptr;
+                }
                 break;
             }
             case AirArgKind::Buffer: {
@@ -1048,6 +1061,9 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 av.ptr.tex_dim = arg.tex_dim;
                 av.ptr.tex_array = arg.tex_array;
                 av.ptr.tex_depth = arg.tex_depth;
+                av.ptr.tex_signed = (arg.type_name.find("<int") != std::string::npos ||
+                                     arg.type_name.find("<short") != std::string::npos ||
+                                     arg.type_name.find("<char") != std::string::npos);
                 av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(GM_AIR_ACCESS_READ);
                 record_binding(GM_AIR_BIND_TEXTURE, arg, av.ptr.desc_slot);
                 break;

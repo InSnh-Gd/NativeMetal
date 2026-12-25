@@ -868,6 +868,20 @@ void test_upstream_metadata_sgm_and_sha256_two_part() {
         assert(!sha256_bytes_two_part(msg, 4, msg, 4, nullptr));
     }
 
+    // Function constant name buffer must accommodate >96-byte C++-namespaced Metal names.
+    static_assert(sizeof(gm::air::GmAirFuncConstInfo::name) == 256u,
+                  "GmAirFuncConstInfo::name must be 256 bytes");
+    {
+        gm::air::GmAirFuncConstInfo fc{};
+        const std::string long_name =
+            "metal::detail::matmul_kernel_specialization::"
+            "long_feature_flag_name_that_exceeds_old_96_byte_buffer_limit_value_0123456789";
+        assert(long_name.size() > 110u && long_name.size() < sizeof(fc.name));
+        std::strncpy(fc.name, long_name.c_str(), sizeof(fc.name) - 1u);
+        fc.name[sizeof(fc.name) - 1u] = '\0';
+        assert(std::string(fc.name) == long_name);
+    }
+
     std::printf("[PASS] test_upstream_metadata_sgm_and_sha256_two_part\n");
 }
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "gm_mesa_aco_internal.h"
+#include "../gm_mesa_nir_opts.h"
 #include <cstdlib>
 
 using namespace gm::aco_detail;
@@ -743,6 +744,8 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       for (int iter = 0; loop_progress && iter < 8; ++iter) {
          loop_progress = false;
          NIR_PASS(loop_progress, nir, nir_opt_remove_phis);
+         NIR_PASS(loop_progress, nir, gm_mesa_opt_undef_phi_cycles);
+         NIR_PASS(loop_progress, nir, nir_opt_undef);
          NIR_PASS(loop_progress, nir, nir_opt_peephole_select, &peephole_opts);
          NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
          NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
@@ -758,6 +761,8 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          if (unrolled) {
             loop_progress = true;
             NIR_PASS(_, nir, nir_opt_remove_phis);
+            NIR_PASS(_, nir, gm_mesa_opt_undef_phi_cycles);
+            NIR_PASS(_, nir, nir_opt_undef);
             NIR_PASS(_, nir, nir_opt_dead_cf);
             NIR_PASS(_, nir, nir_opt_copy_prop);
             NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -777,6 +782,8 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       peephole_opts.expensive_alu_ok = true;
       peephole_opts.discard_ok = true;
       NIR_PASS(_, nir, nir_opt_dead_cf);
+      NIR_PASS(_, nir, gm_mesa_opt_undef_phi_cycles);
+      NIR_PASS(_, nir, nir_opt_undef);
       NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_opts);
       NIR_PASS(_, nir, nir_opt_phi_to_bool);
    }

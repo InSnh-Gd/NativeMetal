@@ -956,7 +956,7 @@ bool AirToNirLowerer::lower_tile_imageblock_ext(const std::string &name,
     //   air.imageblock_write.*(imageblock_ptr, val, uint2 xy [, uint byte_offset])
     //   air.write_imageblock.* (non-slice): (imageblock_ptr, val, uint2 xy [, uint byte_offset])
     if ((starts_with(name, "air.imageblock_write") || starts_with(name, "air.write_imageblock.")) &&
-        !starts_with(name, "air.write_imageblock_slice_to_texture_2d.")) {
+        !starts_with(name, "air.write_imageblock_slice_to_texture_2d")) {
         if (!imageblock_stride_) {
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
                         "imageblock write without imageblock layout");

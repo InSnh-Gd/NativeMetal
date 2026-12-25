@@ -813,7 +813,7 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     res.is_cmat = simd_matrix_elem(inst.type_id, res.cmat_elem);
                     res.cmat_is_signed = v1.is_cmat ? v1.cmat_is_signed : (v2.is_cmat ? v2.cmat_is_signed : true);
                     res.cmat_lane = nir_vec2(&b_, lanes[0], lanes[1]);
-                } else if (out_n > 16u) {
+                } else if (is_wide_vector_type(inst.type_id)) {
                     res.is_agg = true;
                     res.agg.reserve(out_n);
                     for (uint32_t i = 0; i < out_n; ++i) {

@@ -66,7 +66,8 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             name + " selected texture/sampler missing dynamic condition");
             }
-            const bool is_void_op = starts_with(name, "air.write_texture_");
+            const bool is_void_op = starts_with(name, "air.write_texture_") ||
+                                    starts_with(name, "air.block_read_texture_");
             nir_variable *res_var0 = nullptr;
             nir_variable *res_var1 = nullptr;
             if (!is_void_op) {
@@ -127,7 +128,8 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
         if (args[0].ptr.null_tex_cond) {
             nir_def *ncond = args[0].ptr.null_tex_cond;
             bool const_null = false;
-            const bool is_void_op = starts_with(name, "air.write_texture_");
+            const bool is_void_op = starts_with(name, "air.write_texture_") ||
+                                    starts_with(name, "air.block_read_texture_");
             if (eval_const_bool(ncond, const_null)) {
                 if (const_null) return null_result();
                 std::vector<AirVal> next_args = args;
@@ -727,6 +729,214 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             return unpack_result(emit_result(tex));
         }
 
+        // 3b. Block read texture: air.block_read_texture_{1d,1d_array,2d,2d_array,3d}.*
+        // Signature (2d): (tex, smp, coord, offset, lod, access, out_colors_ptr, out_nack_ptr, dims)
+        // Signature (2d_array): (tex, smp, coord, slice, offset, lod, access, out_colors_ptr, out_nack_ptr, dims)
+        if (starts_with(name, "air.block_read_texture_")) {
+            if (args.size() < 9u || !args[2].ssa) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed block_read args");
+            }
+            const bool is_br_2d_array = contains(name, "2d_array") || contains(name, "1d_array");
+            const size_t min_args = is_br_2d_array ? 10u : 9u;
+            if (args.size() < min_args) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed block_read args");
+            }
+            const PointerRef &rtex_ptr = tex_ptr;
+            size_t ai = 2u;
+            nir_def *coord = as_i32_sext(args[ai++].ssa);
+            nir_def *arr_idx = is_br_2d_array ? as_u32(args[ai++].ssa) : nullptr;
+            nir_def *off_v = (ai < args.size() && args[ai].ssa) ? as_i32_sext(args[ai++].ssa) : nullptr;
+            nir_def *lod = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai++].ssa) : nir_imm_int(&b_, 0);
+            ++ai; // access mode
+            if (ai + 2u >= args.size() || !args[ai].is_ptr || !args[ai + 2u].ssa) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing block_read output ptr or dims");
+            }
+            const PointerRef &dst_colors = args[ai].ptr;
+            const AirVal &dst_nack_arg = args[ai + 1u];
+            nir_def *dims_def = args[ai + 2u].ssa;
+            auto eval_const_vec2_u32 = [&](uint32_t op_val_id, nir_def *d, uint32_t &out0, uint32_t &out1) -> bool {
+                if (const AirConstant *c = cur_mod_->lookup_constant(cur_fn_, op_val_id)) {
+                    if (c->kind == ValueKind::ConstDataSeq && c->data.size() >= 2u) {
+                        out0 = static_cast<uint32_t>(c->data[0]);
+                        out1 = static_cast<uint32_t>(c->data[1]);
+                        return true;
+                    }
+                    if (c->kind == ValueKind::ConstAggregate && c->elems.size() >= 2u) {
+                        const AirConstant *e0 = cur_mod_->lookup_constant(cur_fn_, c->elems[0]);
+                        const AirConstant *e1 = cur_mod_->lookup_constant(cur_fn_, c->elems[1]);
+                        if (e0 && e1 &&
+                            (e0->kind == ValueKind::ConstInt || e0->kind == ValueKind::ConstNull) &&
+                            (e1->kind == ValueKind::ConstInt || e1->kind == ValueKind::ConstNull)) {
+                            out0 = (e0->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(e0->int_val) : 0u;
+                            out1 = (e1->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(e1->int_val) : 0u;
+                            return true;
+                        }
+                    }
+                }
+                if (!d || d->num_components < 2u) return false;
+                nir_instr *ins = nir_def_instr(d);
+                if (ins && ins->type == nir_instr_type_load_const) {
+                    const auto *lc = nir_instr_as_load_const(ins);
+                    out0 = lc->value[0].u32;
+                    out1 = lc->value[1].u32;
+                    return true;
+                }
+                if (ins && ins->type == nir_instr_type_alu) {
+                    const auto *alu = nir_instr_as_alu(ins);
+                    if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
+                        uint64_t v0 = 0, v1 = 0;
+                        if (eval_const_u64(alu->src[0].src.ssa, v0) && eval_const_u64(alu->src[1].src.ssa, v1)) {
+                            out0 = static_cast<uint32_t>(v0);
+                            out1 = static_cast<uint32_t>(v1);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            uint32_t bw = 0u, bh = 0u;
+            const uint32_t dims_op_id = (ai + 2u < inst.operands.size()) ? inst.operands[ai + 2u] : 0u;
+            if (!eval_const_vec2_u32(dims_op_id, dims_def, bw, bh)) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " non-constant block_read dimensions");
+            }
+            if (bw == 0u || bh == 0u || bw > 4u || bh > 4u || bw * bh > 16u) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid block_read dimensions");
+            }
+
+            const size_t last_dot = name.rfind('.');
+            const std::string dt = (last_dot != std::string::npos) ? name.substr(last_dot + 1) : std::string();
+            bool br_fp = true;
+            bool br_signed = contains(name, ".s.") || rtex_ptr.tex_signed;
+            uint32_t br_bs = 32u;
+            if (dt == "v4f16" || dt == "f16") { br_fp = true; br_bs = 16u; }
+            else if (dt == "v4f32" || dt == "f32") { br_fp = true; br_bs = 32u; }
+            else if (dt == "v4i32" || dt == "v4s32" || dt == "v4u32") {
+                br_fp = false; br_bs = 32u;
+                if (dt == "v4s32") br_signed = true;
+                else if (dt == "v4u32") br_signed = false;
+            } else if (dt == "v4i16" || dt == "v4s16" || dt == "v4u16") {
+                br_fp = false; br_bs = 16u;
+                if (dt == "v4s16") br_signed = true;
+                else if (dt == "v4u16") br_signed = false;
+            } else if (dt == "v4i8" || dt == "v4s8" || dt == "v4u8") {
+                br_fp = false; br_bs = 8u;
+                if (dt == "v4s8") br_signed = true;
+                else if (dt == "v4u8") br_signed = false;
+            } else {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported block_read type");
+            }
+            const nir_alu_type br_dest_alu = br_fp ? static_cast<nir_alu_type>(nir_type_float | br_bs)
+                                                   : (br_signed ? static_cast<nir_alu_type>(nir_type_int | br_bs)
+                                                                : static_cast<nir_alu_type>(nir_type_uint | br_bs));
+
+            auto matches_v4_type = [&](uint32_t tid) -> bool {
+                uint32_t nc = 0, bs = 0; bool fp = false;
+                return get_vec_info(tid, nc, bs, fp) && nc == 4u && bs == br_bs && fp == br_fp;
+            };
+            uint32_t color_vec_tid = UINT32_MAX;
+            if (matches_v4_type(dst_colors.pointee_tid)) {
+                color_vec_tid = dst_colors.pointee_tid;
+            } else if (dst_colors.pointee_tid < cur_mod_->types.size() &&
+                       cur_mod_->types[dst_colors.pointee_tid].kind == TypeKind::Array &&
+                       matches_v4_type(cur_mod_->types[dst_colors.pointee_tid].elem_type)) {
+                color_vec_tid = cur_mod_->types[dst_colors.pointee_tid].elem_type;
+            } else {
+                for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+                    if (matches_v4_type(t)) { color_vec_tid = t; break; }
+                }
+            }
+            if (color_vec_tid == UINT32_MAX) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing <4 x T> type in module");
+            }
+            uint32_t i8_tid = 0u;
+            for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+                if (cur_mod_->types[t].kind == TypeKind::Integer && cur_mod_->types[t].bit_width == 8u) {
+                    i8_tid = t;
+                    break;
+                }
+            }
+
+            const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
+            nir_def *base_spatial = resize_vec(coord, spatial_c);
+            if (off_v && !is_const_zero_vec(off_v)) {
+                base_spatial = nir_iadd(&b_, base_spatial, resize_vec(off_v, spatial_c));
+            }
+            const uint32_t elem_stride = 4u * (br_bs / 8u);
+            const bool write_nack = dst_nack_arg.is_ptr &&
+                                    dst_nack_arg.ptr.kind != PtrKind::Invalid &&
+                                    dst_nack_arg.ptr.kind != PtrKind::PredicatedOff &&
+                                    !dst_nack_arg.ptr.is_null_or_dead_const;
+
+            for (uint32_t dy = 0u; dy < bh; ++dy) {
+                for (uint32_t dx = 0u; dx < bw; ++dx) {
+                    const uint32_t elem_idx = dy * bw + dx;
+                    nir_def *pcoord = base_spatial;
+                    if (dx != 0u || dy != 0u) {
+                        nir_def *dl[4] = {nir_imm_int(&b_, static_cast<int>(dx)),
+                                          nir_imm_int(&b_, static_cast<int>(dy)),
+                                          nir_imm_int(&b_, 0), nir_imm_int(&b_, 0)};
+                        pcoord = nir_iadd(&b_, base_spatial, nir_vec(&b_, dl, spatial_c));
+                    }
+                    nir_def *full_coord = pcoord;
+                    if (is_array && arr_idx) {
+                        nir_def *lanes[4];
+                        for (uint32_t ci = 0; ci < spatial_c; ++ci) {
+                            lanes[ci] = nir_channel(&b_, pcoord, ci);
+                        }
+                        lanes[spatial_c] = arr_idx;
+                        full_coord = nir_vec(&b_, lanes, ccomps);
+                    }
+                    std::vector<nir_tex_src> srcs;
+                    if (opts_.bindless) {
+                        srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle,
+                                                           make_tex_bindless_handle(rtex_ptr)));
+                    }
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(full_coord, ccomps)));
+                    if (dim != GLSL_SAMPLER_DIM_BUF) {
+                        srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, lod));
+                    }
+                    nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+                    tex->op = nir_texop_txf;
+                    tex->sampler_dim = dim;
+                    tex->is_array = is_array;
+                    tex->is_shadow = false;
+                    tex->coord_components = static_cast<uint8_t>(ccomps);
+                    tex->dest_type = br_dest_alu;
+                    if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
+                    for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+                    const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
+                    nir_def_init(&tex->instr, &tex->def, tex_comps, br_bs);
+                    nir_builder_instr_insert(&b_, &tex->instr);
+
+                    AirVal cval;
+                    cval.type_id = color_vec_tid;
+                    cval.ssa = (tex_comps == 4u) ? &tex->def : resize_vec(&tex->def, 4u);
+                    PointerRef dp = dst_colors;
+                    const uint32_t bo_add = elem_idx * elem_stride;
+                    if (bo_add > 0u) {
+                        dp.byte_offset = dp.byte_offset
+                                             ? nir_iadd_imm(&b_, dp.byte_offset, static_cast<int>(bo_add))
+                                             : nir_imm_int(&b_, static_cast<int>(bo_add));
+                    }
+                    if (!lower_store(dp, cval, elem_stride)) return false;
+
+                    if (write_nack) {
+                        AirVal nval;
+                        nval.type_id = i8_tid;
+                        nval.ssa = nir_imm_intN_t(&b_, 0, 8);
+                        PointerRef np = dst_nack_arg.ptr;
+                        if (elem_idx > 0u) {
+                            np.byte_offset = np.byte_offset
+                                                 ? nir_iadd_imm(&b_, np.byte_offset, static_cast<int>(elem_idx))
+                                                 : nir_imm_int(&b_, static_cast<int>(elem_idx));
+                        }
+                        if (!lower_store(np, nval, 1u)) return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         // LOD queries: nir_texop_lod yields (clamped, unclamped) and takes no array layer.
         if (starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_")) {
             if (args.size() < 3 || !args[1].is_ptr || !args[2].ssa)
@@ -988,94 +1198,227 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
         if (args.size()!=3 || !vec2(0) || !zero(1) || !zero(2))
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported imageblock sample or slice");
         nir_def *xy=nir_u2u32(&b_,args[0].ssa);
+        nir_def *cx=nir_channel(&b_,xy,0);
+        nir_def *cy=nir_channel(&b_,xy,1);
         nir_def *w=imageblock_parameter(0);
         nir_def *h=imageblock_parameter(1);
-        nir_def *x=nir_umin(&b_,nir_channel(&b_,xy,0),nir_iadd_imm(&b_,w,-1));
-        nir_def *y=nir_umin(&b_,nir_channel(&b_,xy,1),nir_iadd_imm(&b_,h,-1));
+        /* Discard OOB writes and zero-select OOB reads (cx >= w || cy >= h) while keeping
+         * clamped x/y for safe in-bounds LDS addressing. */
+        nir_def *oob=nir_ior(&b_,nir_uge(&b_,cx,w),nir_uge(&b_,cy,h));
+        nir_def *x=nir_umin(&b_,cx,nir_iadd_imm(&b_,w,-1));
+        nir_def *y=nir_umin(&b_,cy,nir_iadd_imm(&b_,h,-1));
         out.is_ptr=true;
         out.ptr.kind=PtrKind::ThreadgroupBuffer;
         out.ptr.address_space=4;
         out.ptr.dyn_shared_base=imageblock_parameter(2);
         out.ptr.byte_offset=nir_imul_imm(&b_,nir_iadd(&b_,x,nir_imul(&b_,y,w)),imageblock_stride_);
+        out.ptr.null_tex_cond=oob;
         return true;
     }
     // The slice copy is issued by the invoking shader lane, after the
     // shader's own workgroup barrier. Do not insert a subgroup barrier in
     // divergent control flow and do not assume one lane per output pixel.
-    if (!starts_with(name,"air.write_imageblock_slice_to_texture_2d.") ||
-        args.size()!=9 || !args[0].is_ptr || args[0].ptr.kind!=PtrKind::Texture ||
-        args[0].ptr.tex_dim!=2 || args[0].ptr.tex_array ||
-        !args[1].is_ptr || args[1].ptr.kind!=PtrKind::ThreadgroupBuffer ||
-        args[1].ptr.address_space!=4 || !vec2(3) || !vec2(5) || !args[6].ssa ||
-        !zero(7))
-        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,"unsupported imageblock operation "+name);
-    const size_t dot = name.rfind('.');
-    const std::string tail = (dot != std::string::npos) ? name.substr(dot + 1u) : std::string();
-    const bool is_fp = (tail == "v4f32" || tail == "v2f32" || tail == "f32" ||
-                        tail == "v4f16" || tail == "v2f16" || tail == "f16");
-    const bool is_int = (tail == "v4i32" || tail == "v2i32" || tail == "i32" ||
-                         tail == "v4i16" || tail == "v2i16" || tail == "i16");
-    const bool is_signed = is_int && contains(name, ".s.");
-    const unsigned elem_bits =
-        (tail == "v4f32" || tail == "v2f32" || tail == "f32" ||
-         tail == "v4i32" || tail == "v2i32" || tail == "i32") ? 32u : 16u;
-    const unsigned count =
-        (tail == "v4f16" || tail == "v4f32" || tail == "v4i16" || tail == "v4i32") ? 4u
-      : (tail == "v2f16" || tail == "v2f32" || tail == "v2i16" || tail == "v2i32") ? 2u
-      : (tail == "f16"   || tail == "f32"   || tail == "i16"   || tail == "i32")   ? 1u
-                                                                                    : 0u;
-    if (!is_fp && !is_int)
-        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock element type: " + name);
-    uint64_t region=0;
-    if (!count || count*(elem_bits/8u)>imageblock_stride_ || !eval_const_u64(args[2].ssa,region) ||
-        (region && !vec2(4)))
-        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,"invalid imageblock copy type or extent");
-    nir_def *w=imageblock_parameter(0);
-    nir_def *h=imageblock_parameter(1);
-    nir_def *dims=nir_vec2(&b_,w,h);
-    nir_def *origin=nir_umin(&b_,nir_u2u32(&b_,args[3].ssa),dims);
-    nir_def *extent=nir_isub(&b_,dims,origin);
-    if (region) extent=nir_umin(&b_,extent,nir_u2u32(&b_,args[4].ssa));
-    nir_def *dst=nir_u2u32(&b_,args[5].ssa);
-    nir_def *lod=nir_u2u32(&b_,args[6].ssa);
-    const auto &ptr=args[1].ptr;
-    nir_def *base=threadgroup_offset(ptr,ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_,0));
-    nir_def *texture=make_tex_bindless_handle(args[0].ptr);
-    auto begin_axis = [&](unsigned axis) {
-        auto *var=create_temp_var(glsl_uint_type(),"imageblock_index");
-        nir_store_var(&b_,var,nir_imm_int(&b_,0),1);
-        auto *loop=nir_push_loop(&b_);
-        auto *i=nir_load_var(&b_,var);
-        auto *test=nir_push_if(&b_,nir_uge(&b_,i,nir_channel(&b_,extent,axis)));
-        nir_jump(&b_,nir_jump_break);
-        nir_pop_if(&b_,test);
-        nir_store_var(&b_,var,nir_iadd_imm(&b_,i,1),1);
-        return std::make_pair(loop,i);
+    const bool is_2d_array = starts_with(name, "air.write_imageblock_slice_to_texture_2d_array.");
+    const bool is_2d = starts_with(name, "air.write_imageblock_slice_to_texture_2d.");
+    const size_t expected_args = is_2d_array ? 10u : 9u;
+    if ((!is_2d && !is_2d_array) || args.size() != expected_args ||
+        !args[0].is_ptr || !args[1].is_ptr) {
+        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock operation " + name);
+    }
+
+    if (args[0].ptr.kind == PtrKind::PredicatedOff ||
+        (args[0].ptr.kind == PtrKind::Texture && args[0].ptr.is_null_tex)) {
+        return true;
+    }
+    if (args[0].ptr.null_tex_cond) {
+        bool const_null = false;
+        if (eval_const_bool(args[0].ptr.null_tex_cond, const_null)) {
+            if (const_null) return true;
+            std::vector<AirVal> next_args = args;
+            next_args[0].ptr.null_tex_cond = nullptr;
+            next_args[0].ptr.is_null_tex = false;
+            return lower_imageblock_call(name, inst, next_args, out);
+        }
+        std::vector<AirVal> next_args = args;
+        next_args[0].ptr.null_tex_cond = nullptr;
+        next_args[0].ptr.is_null_tex = false;
+        ++dynamic_cf_depth_;
+        nir_if *nif = nir_push_if(&b_, nir_inot(&b_, args[0].ptr.null_tex_cond));
+        const bool ok = lower_imageblock_call(name, inst, next_args, out);
+        nir_pop_if(&b_, nif);
+        --dynamic_cf_depth_;
+        return ok;
+    }
+    auto is_valid_ib_arg = [](size_t idx, const PointerRef &p) -> bool {
+        if (idx == 0u) {
+            if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff) return false;
+            if (p.kind == PtrKind::Texture && p.is_null_tex) return false;
+            return true;
+        }
+        return p.kind == PtrKind::ThreadgroupBuffer || p.kind == PtrKind::Selected;
     };
-    const auto y=begin_axis(1);
-    const auto x=begin_axis(0);
-    nir_def *delta=nir_vec2(&b_,x.second,y.second);
-    nir_def *src=nir_iadd(&b_,origin,delta);
-    nir_def *index=nir_iadd(&b_,nir_channel(&b_,src,0),nir_imul(&b_,nir_channel(&b_,src,1),w));
-    nir_def *address=nir_iadd(&b_,base,nir_imul_imm(&b_,index,imageblock_stride_));
+    auto dispatch_selected = [&](size_t idx, bool &handled) -> bool {
+        handled = false;
+        const PointerRef &sp = args[idx].ptr;
+        if (sp.kind != PtrKind::Selected || !sp.sel_true || !sp.sel_false) return true;
+        handled = true;
+        bool bv = false;
+        if (sp.sel_cond && eval_const_bool(sp.sel_cond, bv)) {
+            std::vector<AirVal> next_args = args;
+            next_args[idx].ptr = bv ? *sp.sel_true : *sp.sel_false;
+            return lower_imageblock_call(name, inst, next_args, out);
+        }
+        const bool t_valid = is_valid_ib_arg(idx, *sp.sel_true);
+        const bool f_valid = is_valid_ib_arg(idx, *sp.sel_false);
+        if (t_valid && !f_valid) {
+            std::vector<AirVal> next_args = args;
+            next_args[idx].ptr = *sp.sel_true;
+            return lower_imageblock_call(name, inst, next_args, out);
+        }
+        if (!t_valid && f_valid) {
+            std::vector<AirVal> next_args = args;
+            next_args[idx].ptr = *sp.sel_false;
+            return lower_imageblock_call(name, inst, next_args, out);
+        }
+        if (!sp.sel_cond) {
+            return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock operation " + name);
+        }
+        std::vector<AirVal> t_args = args;
+        std::vector<AirVal> f_args = args;
+        t_args[idx].ptr = *sp.sel_true;
+        f_args[idx].ptr = *sp.sel_false;
+        ++dynamic_cf_depth_;
+        nir_if *nif = nir_push_if(&b_, sp.sel_cond);
+        bool ok = lower_imageblock_call(name, inst, t_args, out);
+        nir_push_else(&b_, nif);
+        if (ok) ok = lower_imageblock_call(name, inst, f_args, out);
+        nir_pop_if(&b_, nif);
+        --dynamic_cf_depth_;
+        return ok;
+    };
+    {
+        bool handled = false;
+        if (!dispatch_selected(0u, handled)) return false;
+        if (handled) return true;
+        if (!dispatch_selected(1u, handled)) return false;
+        if (handled) return true;
+    }
+
+    const PointerRef &tex_ptr = args[0].ptr;
+    const bool valid_tex_kind = (tex_ptr.kind == PtrKind::Texture || tex_ptr.kind == PtrKind::GlobalAddr);
+    const bool dim_ok = (tex_ptr.kind == PtrKind::GlobalAddr || tex_ptr.is_promoted_tp_argbuf)
+                            ? true
+                            : (tex_ptr.tex_dim == 2u && tex_ptr.tex_array == is_2d_array);
+    const unsigned lod_idx = is_2d_array ? 7u : 6u;
+    const unsigned implicit_idx = is_2d_array ? 8u : 7u;
+    if (!valid_tex_kind || !dim_ok ||
+        args[1].ptr.kind != PtrKind::ThreadgroupBuffer || args[1].ptr.address_space != 4 ||
+        !vec2(3) || !vec2(5) || !args[lod_idx].ssa ||
+        (is_2d_array && !args[6].ssa) || !zero(implicit_idx)) {
+        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock operation " + name);
+    }
+
+    const size_t dot = name.rfind('.');
+    const std::string dt = (dot != std::string::npos) ? name.substr(dot + 1u) : std::string();
+    unsigned count = 1u;
+    size_t pos = 0u;
+    if (dt.size() >= 3u && dt[0] == 'v' && dt[1] >= '2' && dt[1] <= '4') {
+        count = static_cast<unsigned>(dt[1] - '0');
+        pos = 2u;
+    }
+    const std::string scalar = (pos < dt.size()) ? dt.substr(pos) : std::string();
+    bool is_fp = false;
+    bool is_signed = contains(name, ".s.") || tex_ptr.tex_signed;
+    unsigned elem_bytes = 0u;
+    if (scalar == "f16") {
+        is_fp = true;
+        elem_bytes = 2u;
+    } else if (scalar == "f32") {
+        is_fp = true;
+        elem_bytes = 4u;
+    } else if (scalar == "i8" || scalar == "s8" || scalar == "u8") {
+        is_fp = false;
+        elem_bytes = 1u;
+        if (scalar[0] == 's') is_signed = true;
+        else if (scalar[0] == 'u') is_signed = false;
+    } else if (scalar == "i16" || scalar == "s16" || scalar == "u16") {
+        is_fp = false;
+        elem_bytes = 2u;
+        if (scalar[0] == 's') is_signed = true;
+        else if (scalar[0] == 'u') is_signed = false;
+    } else if (scalar == "i32" || scalar == "s32" || scalar == "u32") {
+        is_fp = false;
+        elem_bytes = 4u;
+        if (scalar[0] == 's') is_signed = true;
+        else if (scalar[0] == 'u') is_signed = false;
+    }
+
+    uint64_t region_const = 0;
+    const bool region_is_const = args[2].ssa && eval_const_u64(args[2].ssa, region_const);
+    const bool needs_size_vec = (!region_is_const || region_const != 0);
+    if (!elem_bytes || count * elem_bytes > imageblock_stride_ ||
+        !args[2].ssa || (needs_size_vec && !vec2(4))) {
+        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "invalid imageblock copy type or extent");
+    }
+
+    nir_def *w = imageblock_parameter(0);
+    nir_def *h = imageblock_parameter(1);
+    nir_def *dims = nir_vec2(&b_, w, h);
+    nir_def *origin = nir_umin(&b_, nir_u2u32(&b_, args[3].ssa), dims);
+    nir_def *extent = nir_isub(&b_, dims, origin);
+    if (!region_is_const) {
+        nir_def *clamped = nir_umin(&b_, extent, nir_u2u32(&b_, args[4].ssa));
+        nir_def *has_reg = (args[2].ssa->bit_size == 1u) ? args[2].ssa : nir_ine_imm(&b_, args[2].ssa, 0);
+        extent = nir_bcsel(&b_, has_reg, clamped, extent);
+    } else if (region_const != 0) {
+        extent = nir_umin(&b_, extent, nir_u2u32(&b_, args[4].ssa));
+    }
+    nir_def *dst = nir_u2u32(&b_, args[5].ssa);
+    nir_def *slice32 = is_2d_array ? nir_u2u32(&b_, args[6].ssa) : nullptr;
+    nir_def *lod = nir_u2u32(&b_, args[lod_idx].ssa);
+    const auto &ptr = args[1].ptr;
+    nir_def *base = threadgroup_offset(ptr, ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0));
+    nir_def *texture = make_tex_bindless_handle(tex_ptr);
+    auto begin_axis = [&](unsigned axis) {
+        auto *var = create_temp_var(glsl_uint_type(), "imageblock_index");
+        nir_store_var(&b_, var, nir_imm_int(&b_, 0), 1);
+        auto *loop = nir_push_loop(&b_);
+        auto *i = nir_load_var(&b_, var);
+        auto *test = nir_push_if(&b_, nir_uge(&b_, i, nir_channel(&b_, extent, axis)));
+        nir_jump(&b_, nir_jump_break);
+        nir_pop_if(&b_, test);
+        nir_store_var(&b_, var, nir_iadd_imm(&b_, i, 1), 1);
+        return std::make_pair(loop, i);
+    };
+    const auto y = begin_axis(1);
+    const auto x = begin_axis(0);
+    nir_def *delta = nir_vec2(&b_, x.second, y.second);
+    nir_def *src = nir_iadd(&b_, origin, delta);
+    nir_def *index = nir_iadd(&b_, nir_channel(&b_, src, 0), nir_imul(&b_, nir_channel(&b_, src, 1), w));
+    nir_def *address = nir_iadd(&b_, base, nir_imul_imm(&b_, index, imageblock_stride_));
     struct _nir_load_shared_indices load{};
-    load.align_mul=elem_bits/8u;
-    nir_def *v = _nir_build_load_shared(&b_, count, elem_bits, address, load);
+    load.align_mul = elem_bytes;
+    nir_def *v = _nir_build_load_shared(&b_, count, elem_bytes * 8u, address, load);
     nir_def *v32 = v;
     if (v->bit_size != 32u) {
         if (is_fp) v32 = nir_f2f32(&b_, v);
         else v32 = is_signed ? nir_i2i32(&b_, v) : nir_u2u32(&b_, v);
     }
     nir_def *color = resize_vec(v32, 4);
-    nir_def *coord = resize_vec(nir_iadd(&b_, dst, delta), 4);
+    nir_def *dst_xy = nir_iadd(&b_, dst, delta);
+    nir_def *coord = is_2d_array
+                         ? nir_vec4(&b_, nir_channel(&b_, dst_xy, 0), nir_channel(&b_, dst_xy, 1),
+                                    slice32, nir_imm_int(&b_, 0))
+                         : resize_vec(dst_xy, 4);
     struct _nir_bindless_image_store_indices write{};
     write.image_dim = GLSL_SAMPLER_DIM_2D;
+    write.image_array = is_2d_array;
     write.format = PIPE_FORMAT_NONE;
     write.access = ACCESS_COHERENT;
     write.src_type = is_fp ? nir_type_float32 : (is_signed ? nir_type_int32 : nir_type_uint32);
     _nir_build_bindless_image_store(&b_, texture, coord, nir_imm_int(&b_, 0), color, lod, write);
-    nir_pop_loop(&b_,x.first);
-    nir_pop_loop(&b_,y.first);
+    nir_pop_loop(&b_, x.first);
+    nir_pop_loop(&b_, y.first);
     return true;
 }
 

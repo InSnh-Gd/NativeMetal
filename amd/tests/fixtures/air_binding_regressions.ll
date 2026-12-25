@@ -6,10 +6,12 @@ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f3
 target triple = "air64-apple-macosx15.0.0"
 
 %struct._texture_2d_t = type opaque
+%struct._texture_2d_array_t = type opaque
 %struct._texture_1d_t = type opaque
 %struct._sampler_t = type opaque
 %struct._texture_cube_t = type opaque
 %struct.Args = type { i32 addrspace(1)* }
+%"struct.metal::_imageblock_base" = type { i8 addrspace(4)* }
 
 declare float @air.calculate_clamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i32)
 declare float @air.calculate_unclamped_lod_texture_2d(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x float>, i32)
@@ -25,6 +27,27 @@ declare { <4 x float>, i8 } @air.read_texture_1d.v4f32(%struct._texture_1d_t add
 declare <4 x half> @air.unpack.unorm.4x8.v4f16(i32)
 declare i8 addrspace(4)* @air.imageblock_data(<2 x i32>, i32, i32)
 declare void @air.write_imageblock_slice_to_texture_2d.i16.v4i32(%struct._texture_2d_t addrspace(1)*, i8 addrspace(4)*, i1, <2 x i16>, <2 x i16>, <2 x i16>, i16, i1, i32)
+declare void @air.write_imageblock_slice_to_texture_2d_array.i16.v4i8(%struct._texture_2d_array_t addrspace(1)*, i8 addrspace(4)*, i1, <2 x i16>, <2 x i16>, <2 x i16>, i32, i16, i1, i32)
+declare void @air.block_read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x i32>, <2 x i32>, i32, i32, <4 x float>*, i8*, <2 x i32>)
+declare void @air.block_read_texture_2d_array.v4f32(%struct._texture_2d_array_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x i32>, i32, <2 x i32>, i32, i32, <4 x float>*, i8*, <2 x i32>)
+declare <3 x half> @air.quad_shuffle_and_fill_down.v3f16(<3 x half>, <3 x half>, i16)
+declare float @air.quad_shuffle_and_fill_up.f32(float, float, i16, i16)
+declare i8 @air.quad_shuffle_and_fill_down.u.i8(i8, i8, i16, i16)
+declare i32 @air.get_thread_index_in_simdgroup.i32()
+declare i32 @air.get_simdgroup_index_in_threadgroup.i32()
+declare i32 @air.get_simdgroups_per_threadgroup.i32()
+declare i32 @air.get_quadgroup_size.i32()
+declare i32 @air.get_thread_index_in_quadgroup.i32()
+declare i32 @air.get_quadgroup_index_in_threadgroup.i32()
+declare i32 @air.get_quadgroups_per_threadgroup.i32()
+declare i32 @air.min3.s.i32(i32, i32, i32)
+declare i32 @air.min3.u.i32(i32, i32, i32)
+declare i32 @air.max3.s.i32(i32, i32, i32)
+declare i32 @air.max3.u.i32(i32, i32, i32)
+declare i32 @air.addsat.u.i32(i32, i32)
+declare i32 @air.addsat.s.i32(i32, i32)
+declare i32 @air.subsat.u.i32(i32, i32)
+declare i32 @air.subsat.s.i32(i32, i32)
 declare i32 @air.get_num_samples.i32()
 declare float @air.round.f32(float)
 declare half @air.round.f16(half)
@@ -311,9 +334,111 @@ entry:
   ret void
 }
 
+; Quad shuffle_and_fill + subgroup/quad thread-index queries + min3/max3 + addsat/subsat
+define void @quad_fill_and_int_intrinsics_kernel(i32 addrspace(1)* %in_i, float addrspace(1)* %in_f, <3 x half> addrspace(1)* %in_h3, i32 addrspace(1)* %out_i, float addrspace(1)* %out_f, i32 %tid) {
+entry:
+  %pi = getelementptr inbounds i32, i32 addrspace(1)* %in_i, i32 %tid
+  %pf = getelementptr inbounds float, float addrspace(1)* %in_f, i32 %tid
+  %ph = getelementptr inbounds <3 x half>, <3 x half> addrspace(1)* %in_h3, i32 %tid
+  %iv = load i32, i32 addrspace(1)* %pi, align 4
+  %fv = load float, float addrspace(1)* %pf, align 4
+  %hv = load <3 x half>, <3 x half> addrspace(1)* %ph, align 8
+  %qf_h3 = call <3 x half> @air.quad_shuffle_and_fill_down.v3f16(<3 x half> %hv, <3 x half> zeroinitializer, i16 1)
+  %qf_f = call float @air.quad_shuffle_and_fill_up.f32(float %fv, float 1.0, i16 2, i16 4)
+  %qf_f0 = call float @air.quad_shuffle_and_fill_up.f32(float %qf_f, float 2.0, i16 0, i16 4)
+  %qf_f4 = call float @air.quad_shuffle_and_fill_up.f32(float %qf_f0, float 3.0, i16 4, i16 4)
+  %b8 = trunc i32 %iv to i8
+  %qf_u8 = call i8 @air.quad_shuffle_and_fill_down.u.i8(i8 %b8, i8 7, i16 1, i16 2)
+  %s0 = call i32 @air.get_thread_index_in_simdgroup.i32()
+  %s1 = call i32 @air.get_simdgroup_index_in_threadgroup.i32()
+  %s2 = call i32 @air.get_simdgroups_per_threadgroup.i32()
+  %s3 = call i32 @air.get_quadgroup_size.i32()
+  %s4 = call i32 @air.get_thread_index_in_quadgroup.i32()
+  %s5 = call i32 @air.get_quadgroup_index_in_threadgroup.i32()
+  %s6 = call i32 @air.get_quadgroups_per_threadgroup.i32()
+  %mn_s = call i32 @air.min3.s.i32(i32 %iv, i32 %s0, i32 %s1)
+  %mn_u = call i32 @air.min3.u.i32(i32 %mn_s, i32 %s2, i32 %s3)
+  %mx_s = call i32 @air.max3.s.i32(i32 %mn_u, i32 %s4, i32 %s5)
+  %mx_u = call i32 @air.max3.u.i32(i32 %mx_s, i32 %s6, i32 %tid)
+  %as_u = call i32 @air.addsat.u.i32(i32 %mx_u, i32 %iv)
+  %as_s = call i32 @air.addsat.s.i32(i32 %as_u, i32 -3)
+  %ss_u = call i32 @air.subsat.u.i32(i32 %as_s, i32 1)
+  %ss_s = call i32 @air.subsat.s.i32(i32 %ss_u, i32 %tid)
+  %u8e = zext i8 %qf_u8 to i32
+  %iout = add i32 %ss_s, %u8e
+  %h0 = extractelement <3 x half> %qf_h3, i32 0
+  %h0f = fpext half %h0 to float
+  %fout = fadd float %qf_f4, %h0f
+  %poi = getelementptr inbounds i32, i32 addrspace(1)* %out_i, i32 %tid
+  %pof = getelementptr inbounds float, float addrspace(1)* %out_f, i32 %tid
+  store i32 %iout, i32 addrspace(1)* %poi, align 4
+  store float %fout, float addrspace(1)* %pof, align 4
+  ret void
+}
+
+; air.block_read_texture_2d + 2d_array (with non-null and null out_nack_ptr)
+define void @block_read_texture_2d_kernel(%struct._texture_2d_t addrspace(1)* %t2d, %struct._texture_2d_array_t addrspace(1)* %t2da, %struct._sampler_t addrspace(2)* %smp, <4 x float> addrspace(1)* %out, i32 %tid) {
+entry:
+  %colors = alloca [4 x <4 x float>], align 16
+  %nacks = alloca [4 x i8], align 1
+  %cptr = getelementptr inbounds [4 x <4 x float>], [4 x <4 x float>]* %colors, i32 0, i32 0
+  %nptr = getelementptr inbounds [4 x i8], [4 x i8]* %nacks, i32 0, i32 0
+  %c0 = insertelement <2 x i32> undef, i32 %tid, i32 0
+  %coord = insertelement <2 x i32> %c0, i32 1, i32 1
+  call void @air.block_read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)* %t2d, %struct._sampler_t addrspace(2)* %smp, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 0, <4 x float>* %cptr, i8* %nptr, <2 x i32> <i32 2, i32 2>)
+  %v0 = load <4 x float>, <4 x float>* %cptr, align 16
+  %p3 = getelementptr inbounds <4 x float>, <4 x float>* %cptr, i32 3
+  %v3 = load <4 x float>, <4 x float>* %p3, align 16
+  %nk = load i8, i8* %nptr, align 1
+  %nkf = uitofp i8 %nk to float
+  call void @air.block_read_texture_2d_array.v4f32(%struct._texture_2d_array_t addrspace(1)* %t2da, %struct._sampler_t addrspace(2)* %smp, <2 x i32> %coord, i32 0, <2 x i32> zeroinitializer, i32 0, i32 0, <4 x float>* %cptr, i8* null, <2 x i32> <i32 2, i32 1>)
+  %va = load <4 x float>, <4 x float>* %cptr, align 16
+  %s0 = fadd <4 x float> %v0, %v3
+  %s1 = fadd <4 x float> %s0, %va
+  %x0 = extractelement <4 x float> %s1, i32 0
+  %x1 = fadd float %x0, %nkf
+  %fin = insertelement <4 x float> %s1, float %x1, i32 0
+  %po = getelementptr inbounds <4 x float>, <4 x float> addrspace(1)* %out, i32 %tid
+  store <4 x float> %fin, <4 x float> addrspace(1)* %po, align 16
+  ret void
+}
+
+; Imageblock 8-byte aligned stride + _imageblock_base wrapper + OOB guard + 2d_array i8 slice + dynamic has_size + selected texture
+define void @imageblock_wrapper_array_oob_kernel(%struct._texture_2d_array_t addrspace(1)* %ta0, %struct._texture_2d_array_t addrspace(1)* %ta1, %"struct.metal::_imageblock_base" %ibw, i32 addrspace(1)* %out, i32 %tid) {
+entry:
+  %ibp = extractvalue %"struct.metal::_imageblock_base" %ibw, 0
+  %c0 = insertelement <2 x i32> undef, i32 %tid, i32 0
+  %coord = insertelement <2 x i32> %c0, i32 0, i32 1
+  %cell = call i8 addrspace(4)* @air.imageblock_data(<2 x i32> %coord, i32 0, i32 0)
+  %cell32 = bitcast i8 addrspace(4)* %cell to i32 addrspace(4)*
+  store i32 %tid, i32 addrspace(4)* %cell32, align 4
+  %rd = load i32, i32 addrspace(4)* %cell32, align 4
+  %po = getelementptr inbounds i32, i32 addrspace(1)* %out, i32 %tid
+  store i32 %rd, i32 addrspace(1)* %po, align 4
+  %pick = icmp eq i32 %tid, 0
+  %tsel = select i1 %pick, %struct._texture_2d_array_t addrspace(1)* %ta0, %struct._texture_2d_array_t addrspace(1)* %ta1
+  call void @air.write_imageblock_slice_to_texture_2d_array.i16.v4i8(%struct._texture_2d_array_t addrspace(1)* %tsel, i8 addrspace(4)* %ibp, i1 %pick, <2 x i16> zeroinitializer, <2 x i16> <i16 2, i16 2>, <2 x i16> zeroinitializer, i32 1, i16 0, i1 false, i32 3)
+  ret void
+}
+
+; Non-NIR-width LLVM vector (<10 x float>) load, extract, insert, shuffle, store
+define void @non_nir_wide_vec10_kernel(<10 x float> addrspace(1)* %in, <10 x float> addrspace(1)* %out, i32 %tid) {
+entry:
+  %pi = getelementptr inbounds <10 x float>, <10 x float> addrspace(1)* %in, i32 %tid
+  %v = load <10 x float>, <10 x float> addrspace(1)* %pi, align 4
+  %e0 = extractelement <10 x float> %v, i32 0
+  %e9 = extractelement <10 x float> %v, i32 9
+  %sum = fadd float %e0, %e9
+  %v2 = insertelement <10 x float> %v, float %sum, i32 5
+  %shuf = shufflevector <10 x float> %v2, <10 x float> %v, <10 x i32> <i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>
+  %po = getelementptr inbounds <10 x float>, <10 x float> addrspace(1)* %out, i32 %tid
+  store <10 x float> %shuf, <10 x float> addrspace(1)* %po, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110, !130}
+!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110, !130, !160, !170, !180, !190}
 !air.fragment = !{!20, !30, !80, !120}
 !air.vertex = !{!140, !150}
 
@@ -412,3 +537,30 @@ entry:
 !150 = !{ptr @void_noop_vs, !2, !151}
 !151 = !{!152}
 !152 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
+!160 = !{ptr @quad_fill_and_int_intrinsics_kernel, !2, !161}
+!161 = !{!162, !163, !164, !165, !166, !167}
+!162 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"int", !"air.arg_name", !"in_i"}
+!163 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in_f"}
+!164 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"half3", !"air.arg_name", !"in_h3"}
+!165 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"int", !"air.arg_name", !"out_i"}
+!166 = !{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out_f"}
+!167 = !{i32 5, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!170 = !{ptr @block_read_texture_2d_kernel, !2, !171}
+!171 = !{!172, !173, !174, !175, !176}
+!172 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"t2d"}
+!173 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"texture2d_array<float, read>", !"air.arg_name", !"t2da"}
+!174 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
+!175 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!176 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!180 = !{ptr @imageblock_wrapper_array_oob_kernel, !2, !181}
+!181 = !{!182, !183, !184, !185, !186}
+!182 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d_array<char, write>", !"air.arg_name", !"ta0"}
+!183 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d_array<uchar, write>", !"air.arg_name", !"ta1"}
+!184 = !{i32 2, !"air.imageblock", !"air.imageblock_data_size", i32 2, !"air.address_space", i32 4, !"air.arg_type_name", !"imageblock<uchar4, layout_explicit>", !"air.arg_name", !"ibw"}
+!185 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!186 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!190 = !{ptr @non_nir_wide_vec10_kernel, !2, !191}
+!191 = !{!192, !193, !194}
+!192 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in"}
+!193 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!194 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}

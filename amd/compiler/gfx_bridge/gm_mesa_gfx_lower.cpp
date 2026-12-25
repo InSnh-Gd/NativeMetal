@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Garnet / NativeMetal-AMD Contributors
 #include "gm_mesa_gfx_internal.h"
+#include "../gm_mesa_nir_opts.h"
 #include "../gm_air_to_nir.h"
 
 #include "../gm_vertex_fetch.h"
@@ -701,6 +702,8 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
       for (int iter = 0; loop_progress && iter < 6; ++iter) {
          loop_progress = false;
          NIR_PASS(loop_progress, nir, nir_opt_remove_phis);
+         NIR_PASS(loop_progress, nir, gm_mesa_opt_undef_phi_cycles);
+         NIR_PASS(loop_progress, nir, nir_opt_undef);
          NIR_PASS(loop_progress, nir, nir_opt_peephole_select, &peephole_opts);
          NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
          NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
@@ -716,6 +719,8 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
          if (unrolled) {
             loop_progress = true;
             NIR_PASS(_, nir, nir_opt_remove_phis);
+            NIR_PASS(_, nir, gm_mesa_opt_undef_phi_cycles);
+            NIR_PASS(_, nir, nir_opt_undef);
             NIR_PASS(_, nir, nir_opt_dead_cf);
             NIR_PASS(_, nir, nir_opt_copy_prop);
             NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -955,6 +960,7 @@ run_link_post_varying_cleanup(nir_shader *nir)
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_lower_pack);
+      NIR_PASS(progress, nir, gm_mesa_opt_undef_phi_cycles);
       NIR_PASS(progress, nir, nir_opt_undef);
    }
    NIR_PASS(_, nir, nir_opt_dce);
@@ -1009,6 +1015,7 @@ gm_mesa_opt_link_varyings_gfx12(nir_shader *producer_nir,
    NIR_PASS(_, producer_nir, nir_opt_copy_prop);
    NIR_PASS(_, producer_nir, nir_opt_constant_folding);
    NIR_PASS(_, producer_nir, nir_opt_dce);
+   NIR_PASS(_, producer_nir, gm_mesa_opt_undef_phi_cycles);
    NIR_PASS(_, producer_nir, nir_opt_undef);
    NIR_PASS(_, producer_nir, nir_opt_load_store_update_alignments);
    nir_shader_gather_info(producer_nir, nir_shader_get_entrypoint(producer_nir));
@@ -1016,6 +1023,7 @@ gm_mesa_opt_link_varyings_gfx12(nir_shader *producer_nir,
    NIR_PASS(_, consumer_nir, nir_opt_copy_prop);
    NIR_PASS(_, consumer_nir, nir_opt_constant_folding);
    NIR_PASS(_, consumer_nir, nir_opt_dce);
+   NIR_PASS(_, consumer_nir, gm_mesa_opt_undef_phi_cycles);
    NIR_PASS(_, consumer_nir, nir_opt_undef);
    NIR_PASS(_, consumer_nir, nir_opt_load_store_update_alignments);
    nir_shader_gather_info(consumer_nir, nir_shader_get_entrypoint(consumer_nir));

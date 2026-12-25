@@ -249,7 +249,7 @@ struct GmAirFuncConstInfo {
     uint32_t type = 0;
     uint32_t required = 0;
     uint32_t specialized = 0;
-    char name[96] = {};
+    char name[256] = {};
 };
 
 struct GmAirInlineSamplerInfo {
