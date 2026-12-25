@@ -287,7 +287,7 @@ private:
     }
 
     uint8_t *matrix_memory(const nir_src &src, uint64_t at, size_t bytes) {
-        return nir_deref_mode_is(nir_src_as_deref(src), nir_var_mem_shared) ? shared(at, bytes) : mem_.at(at, bytes);
+        return (nir_src_as_deref(src)->modes == nir_var_mem_shared) ? shared(at, bytes) : mem_.at(at, bytes);
     }
 
     void matrix_store(nir_intrinsic_instr *in, const Mask &m) {

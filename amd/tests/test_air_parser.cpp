@@ -284,7 +284,8 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
                                                  bool add_simdgroup_matrix_call,
                                                  bool add_mesh_entry,
                                                  uint64_t kernel_type_override = 12u,
-                                                 uint64_t constant_type = 4u) {
+                                                 uint64_t constant_type = 4u,
+                                                 uint32_t load_align_enc = 3u) {
     BitWriter bw;
     bw.write_magic();
 
@@ -395,7 +396,7 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
         // Next val id = mod_val_count
         // FN_INST_LOAD (code=20): [rel_ptr, explicit_ty, align_enc, vol]
         // rel_ptr = next_val - 0 = mod_val_count
-        bw.emit_unabbrev(4u, 20u, {mod_val_count, 4u, 3u, 0u});
+        bw.emit_unabbrev(4u, 20u, {mod_val_count, 4u, load_align_enc, 0u});
         // Now next_val = mod_val_count + 1; loaded val is mod_val_count (rel=1), dst ptr @_ZL5kMode is val 1 (rel = next_val - 1 = mod_val_count)
         // FN_INST_STORE (code=44): [rel_ptr, rel_val, align_enc, vol]
         bw.emit_unabbrev(4u, 44u, {mod_val_count, 1u, 3u, 0u});
@@ -871,6 +872,26 @@ void test_upstream_metadata_sgm_and_sha256_two_part() {
 }
 
 void test_standalone_lowering_fail_closed() {
+    // Regression: LLVM 15+ Align::Max() (2^32) encodes align_enc=33 in FN_INST_LOAD;
+    // must decode cleanly without 32-bit shift UB and cap to 2^29 for positive NIR align_mul.
+    {
+        auto bc = build_synthetic_air_bitcode(false, false, false, false, 12u, 4u, 33u);
+        AirModule mod;
+        std::string err;
+        assert(parse_air_bitcode(bc.data(), bc.size(), mod, err));
+        bool saw_capped_load = false;
+        for (const auto &fn : mod.functions) {
+            for (const auto &bb : fn.blocks) {
+                for (const auto &in : bb.insts) {
+                    if (in.kind == InstKind::Load) {
+                        assert(in.alignment == (1u << 29));
+                        saw_capped_load = true;
+                    }
+                }
+            }
+        }
+        assert(saw_capped_load);
+    }
 #ifndef GM_AIR_HAS_MESA
     auto bc = build_synthetic_air_bitcode(false, false, false, false);
     AirModule mod;

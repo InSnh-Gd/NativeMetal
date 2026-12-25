@@ -583,7 +583,7 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                         gv.addr_space = addr_space;
                         gv.is_const = is_const;
                         gv.init_val_id = init_id;
-                        gv.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        gv.alignment = decode_bitcode_alignment(align_enc);
                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
                             gv.section = mod_.sections[sec_idx - 1];
                         }

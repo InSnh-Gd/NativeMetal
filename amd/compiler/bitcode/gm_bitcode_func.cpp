@@ -349,7 +349,7 @@ bool BitcodeParser::parse_function_block(unsigned abbrev_w, size_t end_pos, std:
                         inst.kind = InstKind::Alloca;
                         inst.type_id = ptr_tid;
                         inst.aux_type_id = alloc_tid;
-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.alignment = decode_bitcode_alignment(align_enc);
                         inst.operands = {size_val};
                         return emit_inst(std::move(inst), true, false);
                     }
@@ -371,7 +371,7 @@ bool BitcodeParser::parse_function_block(unsigned abbrev_w, size_t end_pos, std:
                         AirInst inst;
                         inst.kind = InstKind::Load;
                         inst.type_id = res_tid;
-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.alignment = decode_bitcode_alignment(align_enc);
                         inst.is_volatile = is_vol;
                         inst.operands = {ptr};
                         return emit_inst(std::move(inst), true, false);
@@ -388,7 +388,7 @@ bool BitcodeParser::parse_function_block(unsigned abbrev_w, size_t end_pos, std:
                         AirInst inst;
                         inst.kind = InstKind::Store;
                         inst.type_id = 0;
-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
+                        inst.alignment = decode_bitcode_alignment(align_enc);
                         inst.is_volatile = is_vol;
                         inst.operands = {ptr, val};
                         return emit_inst(std::move(inst), false, false);

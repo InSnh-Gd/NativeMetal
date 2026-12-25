@@ -19,6 +19,15 @@ namespace gm::air {
 
 namespace detail {
 
+// Decode LLVM bitcode alignment encoding (0 = unspecified, k > 0 = 2^(k-1)).
+// LLVM 15+ allows MaxAlignmentExponent=32 (align_enc=33 -> 4 GiB on dead/null loads);
+// cap at 2^29 so uint32_t shift never overflows and NIR signed align_mul stays positive.
+inline uint32_t decode_bitcode_alignment(uint32_t align_enc) {
+    if (align_enc == 0u) return 0u;
+    const uint32_t exp = align_enc - 1u;
+    return (exp >= 29u) ? (1u << 29) : (1u << exp);
+}
+
 // Standard LLVM Bitstream / Bitcode block & record IDs.
 enum BlockId : uint32_t {
     BLK_BLOCKINFO = 0,

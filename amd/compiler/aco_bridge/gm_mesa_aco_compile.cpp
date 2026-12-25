@@ -440,7 +440,7 @@ fold_shared_deref_ushr_indices(nir_shader *nir)
                continue;
             nir_deref_instr *deref = nir_instr_as_deref(instr);
             if (deref->deref_type != nir_deref_type_array ||
-                !nir_deref_mode_must_be(deref, nir_var_mem_shared))
+                deref->modes != nir_var_mem_shared)
                continue;
             nir_def *idx = deref->arr.index.ssa;
             if (!idx || nir_def_instr(idx)->type != nir_instr_type_alu)
