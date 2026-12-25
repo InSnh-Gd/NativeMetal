@@ -440,6 +440,7 @@ static bool
 vs_allows_ngg_culling(const nir_shader *nir, uint32_t verts_per_prim, uint32_t param_exports)
 {
    return verts_per_prim == 3u && !nir->info.writes_memory &&
+          (nir->info.outputs_written & VARYING_BIT_POS) != 0 &&
           !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_INVOCATION) &&
           param_exports <= 12u;
 }
@@ -1183,6 +1184,32 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       return pipe;
    }
 
+   nir_shader_gather_info(vs_nir, nir_shader_get_entrypoint(vs_nir));
+   const bool vs_had_explicit_pos = (vs_nir->info.outputs_written & VARYING_BIT_POS) != 0;
+   if (vs_nir->info.stage == MESA_SHADER_VERTEX && !vs_had_explicit_pos) {
+      /* Void / buffer-write-only Metal vertex shaders (rasterizationEnabled = NO) emit no
+       * [[position]]. Synthesize an off-frustum culled VARYING_SLOT_POS (-2, -2, 0, 1) so
+       * GFX12 NGG POS0 export stays well-defined and never falls back to on-screen (0, 0, 0, 1). */
+      nir_function_impl *impl = nir_shader_get_entrypoint(vs_nir);
+      nir_block *last_blk = nir_impl_last_block(impl);
+      nir_builder vb = nir_builder_at(
+          nir_block_ends_in_jump(last_blk) ? nir_after_block_before_jump(last_blk)
+                                           : nir_after_block(last_blk));
+      nir_def *culled_pos = nir_imm_vec4(&vb, -2.0f, -2.0f, 0.0f, 1.0f);
+      struct _nir_store_output_indices pidx = {};
+      pidx.base = static_cast<int>(vs_nir->num_outputs);
+      pidx.range = 1;
+      pidx.write_mask = 0xFu;
+      pidx.component = 0;
+      pidx.src_type = nir_type_float32;
+      pidx.io_semantics.location = VARYING_SLOT_POS;
+      pidx.io_semantics.num_slots = 1;
+      _nir_build_store_output(&vb, culled_pos, nir_imm_int(&vb, 0), pidx);
+      vs_nir->num_outputs = std::max(vs_nir->num_outputs, static_cast<unsigned>(pidx.base + 1));
+      nir_shader_gather_info(vs_nir, impl);
+      nir_validate_shader(vs_nir, "gm_mesa_compile_graphics_gfx12: vs synth culled pos");
+   }
+
    bool fs_uses_barycentric = false;
    gm_gfx12_rt_lower_result fs_rt;
    if (fs_nir) {
@@ -1247,6 +1274,7 @@ gm_mesa_compile_graphics_gfx12(nir_shader *vs_nir,
       nir_shader_gather_info(vs_nir, nir_shader_get_entrypoint(vs_nir));
 
       const bool use_ngg_culling =
+          vs_had_explicit_pos &&
           effective_ngg_culling(opts.enable_ngg_culling) &&
           vs_allows_ngg_culling(vs_nir, opts.num_vertices_per_primitive, pipe.io_link.vs_out_count);
       pipe.io_link.ngg_culling_enabled = use_ngg_culling;

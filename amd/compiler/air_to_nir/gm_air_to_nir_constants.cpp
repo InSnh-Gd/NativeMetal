@@ -129,12 +129,48 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
             return av;
         }
         if (c.kind == ValueKind::ConstInt) {
-            const uint32_t bs = nir_bit_size_for_scalar(cur_mod_->types[c.type_id]);
-            if (bs == 1) av.ssa = nir_imm_bool(&b_, (c.int_val & 1u) != 0);
-            else av.ssa = nir_imm_intN_t(&b_, c.int_val, bs);
+            const AirType &t = cur_mod_->types[c.type_id];
+            auto make_int_scalar = [&](uint32_t stid) -> nir_def * {
+                const uint32_t bs = nir_bit_size_for_scalar(cur_mod_->types[stid]);
+                return (bs == 1) ? nir_imm_bool(&b_, (c.int_val & 1u) != 0)
+                                 : nir_imm_intN_t(&b_, c.int_val, bs);
+            };
+            if (t.kind == TypeKind::Vector && t.count > 0) {
+                if (is_wide_vector_type(c.type_id)) {
+                    av.is_agg = true;
+                    av.agg.reserve(static_cast<size_t>(t.count));
+                    for (size_t i = 0; i < static_cast<size_t>(t.count); ++i) {
+                        AirVal ev;
+                        ev.type_id = t.elem_type;
+                        ev.ssa = make_int_scalar(t.elem_type);
+                        av.agg.push_back(std::move(ev));
+                    }
+                    return av;
+                }
+                av.ssa = nir_replicate(&b_, make_int_scalar(t.elem_type), static_cast<unsigned>(t.count));
+                return av;
+            }
+            av.ssa = make_int_scalar(c.type_id);
             return av;
         }
         if (c.kind == ValueKind::ConstFloat) {
+            const AirType &t = cur_mod_->types[c.type_id];
+            if (t.kind == TypeKind::Vector && t.count > 0) {
+                if (is_wide_vector_type(c.type_id)) {
+                    av.is_agg = true;
+                    av.agg.reserve(static_cast<size_t>(t.count));
+                    for (size_t i = 0; i < static_cast<size_t>(t.count); ++i) {
+                        AirVal ev;
+                        ev.type_id = t.elem_type;
+                        ev.ssa = make_scalar_const_float(t.elem_type, c.int_val);
+                        av.agg.push_back(std::move(ev));
+                    }
+                    return av;
+                }
+                av.ssa = nir_replicate(&b_, make_scalar_const_float(t.elem_type, c.int_val),
+                                       static_cast<unsigned>(t.count));
+                return av;
+            }
             av.ssa = make_scalar_const_float(c.type_id, c.int_val);
             return av;
         }

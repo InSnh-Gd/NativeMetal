@@ -33,6 +33,19 @@ declare half @air.acos.f16(half)
 declare float @air.pow.f32(float, float)
 declare void @llvm.assume(i1)
 declare i1 @air.is_uniform.i32(i32)
+declare bfloat @air.fmod.bf16(bfloat, bfloat)
+declare bfloat @air.exp2.bf16(bfloat)
+declare bfloat @air.tanh.bf16(bfloat)
+declare bfloat @air.round.bf16(bfloat)
+declare bfloat @air.sqrt.bf16(bfloat)
+declare bfloat @air.fract.bf16(bfloat)
+declare bfloat @air.tanpi.bf16(bfloat)
+declare bfloat @air.copysign.bf16(bfloat, bfloat)
+declare bfloat @air.ldexp.bf16(bfloat, i32)
+declare bfloat @air.fdim.bf16(bfloat, bfloat)
+declare bfloat @air.asin.bf16(bfloat)
+declare bfloat @air.simd_sum.bf16(bfloat)
+declare float @air.tanpi.f32(float)
 declare i32 @air.quad_shuffle_up.i32(i32, i16)
 declare i32 @air.quad_shuffle_down.i32(i32, i16)
 declare i64 @air.quad_ballot(i1)
@@ -252,10 +265,57 @@ entry:
   ret <4 x i16> %r1
 }
 
+; General bfloat16 math/subgroup promotion + exact period-1 pole-safe tanpi
+define void @bf16_extended_math_kernel(bfloat addrspace(1)* %in_a, bfloat addrspace(1)* %in_b, float addrspace(1)* %in_f, bfloat addrspace(1)* %out_bf, float addrspace(1)* %out_f, i32 %tid) {
+entry:
+  %idx = zext i32 %tid to i64
+  %pa = getelementptr inbounds bfloat, bfloat addrspace(1)* %in_a, i64 %idx
+  %pb = getelementptr inbounds bfloat, bfloat addrspace(1)* %in_b, i64 %idx
+  %pf = getelementptr inbounds float, float addrspace(1)* %in_f, i64 %idx
+  %a = load bfloat, bfloat addrspace(1)* %pa, align 2
+  %b = load bfloat, bfloat addrspace(1)* %pb, align 2
+  %f = load float, float addrspace(1)* %pf, align 4
+  %m0 = call bfloat @air.fmod.bf16(bfloat %a, bfloat %b)
+  %m1 = call bfloat @air.exp2.bf16(bfloat %m0)
+  %m2 = call bfloat @air.tanh.bf16(bfloat %m1)
+  %m3 = call bfloat @air.round.bf16(bfloat %m2)
+  %m4 = call bfloat @air.sqrt.bf16(bfloat %m3)
+  %m5 = call bfloat @air.fract.bf16(bfloat %m4)
+  %m6 = call bfloat @air.tanpi.bf16(bfloat %m5)
+  %m7 = call bfloat @air.copysign.bf16(bfloat %m6, bfloat %b)
+  %m8 = call bfloat @air.ldexp.bf16(bfloat %m7, i32 3)
+  %m9 = call bfloat @air.fdim.bf16(bfloat %m8, bfloat %a)
+  %m10 = call bfloat @air.asin.bf16(bfloat %m9)
+  %m11 = call bfloat @air.simd_sum.bf16(bfloat %m10)
+  %tf = call float @air.tanpi.f32(float %f)
+  %pob = getelementptr inbounds bfloat, bfloat addrspace(1)* %out_bf, i64 %idx
+  %pof = getelementptr inbounds float, float addrspace(1)* %out_f, i64 %idx
+  store bfloat %m11, bfloat addrspace(1)* %pob, align 2
+  store float %tf, float addrspace(1)* %pof, align 4
+  ret void
+}
+
+; Void vertex shader writing only a device buffer (rasterizationEnabled = NO, no [[position]])
+define void @void_buf_write_vs(float addrspace(1)* %out, i32 %vid) {
+entry:
+  %idx = zext i32 %vid to i64
+  %p = getelementptr inbounds float, float addrspace(1)* %out, i64 %idx
+  %fv = uitofp i32 %vid to float
+  store float %fv, float addrspace(1)* %p, align 4
+  ret void
+}
+
+; Void vertex shader without memory writes or [[position]] (guards NGG culling off)
+define void @void_noop_vs(i32 %vid) {
+entry:
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110}
+!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110, !130}
 !air.fragment = !{!20, !30, !80, !120}
+!air.vertex = !{!140, !150}
 
 !0 = !{i32 2, i32 7, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -337,3 +397,18 @@ entry:
 !122 = !{!124}
 !123 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"short4"}
 !124 = !{i32 0, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sid"}
+!130 = !{ptr @bf16_extended_math_kernel, !2, !131}
+!131 = !{!132, !133, !134, !135, !136, !137}
+!132 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"in_a"}
+!133 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"in_b"}
+!134 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in_f"}
+!135 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"bfloat", !"air.arg_name", !"out_bf"}
+!136 = !{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out_f"}
+!137 = !{i32 5, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!140 = !{ptr @void_buf_write_vs, !2, !141}
+!141 = !{!142, !143}
+!142 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!143 = !{i32 1, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
+!150 = !{ptr @void_noop_vs, !2, !151}
+!151 = !{!152}
+!152 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}

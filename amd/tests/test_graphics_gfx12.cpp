@@ -822,7 +822,8 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          lopts.local_size_override[0] = 4u;
       } else if (ep.func_name == "coh_atomic_kernel" || ep.func_name == "tex_coherence_1d_kernel" ||
                  ep.func_name == "math_edge_cases_kernel" || ep.func_name == "quad_and_int_ops_kernel" ||
-                 ep.func_name == "is_uniform_assume_only_kernel") {
+                 ep.func_name == "is_uniform_assume_only_kernel" ||
+                 ep.func_name == "bf16_extended_math_kernel") {
          lopts.local_size_override[0] = 64u;
          lopts.local_size_override[1] = 1u;
          lopts.local_size_override[2] = 1u;
@@ -841,6 +842,7 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
       unsigned fround_even_ops = 0, ftrunc_ops = 0, f2f32_ops = 0, feq_ops = 0;
       unsigned vote_all_ops = 0, sample_pos_ubo_loads = 0, fs_signed_i16_stores = 0;
       unsigned bitfield_insert_ops = 0, ffract_ops = 0;
+      unsigned bf2f_ops = 0, fp16_alu_ops = 0, frem_ops = 0, fexp2_ops = 0, fsqrt_ops = 0;
       nir_foreach_function_impl (impl, out.nir) {
          nir_foreach_block (blk, impl) {
             nir_foreach_instr (ins, blk) {
@@ -881,6 +883,16 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                   if (alu->op == nir_op_feq) ++feq_ops;
                   if (alu->op == nir_op_bitfield_insert) ++bitfield_insert_ops;
                   if (alu->op == nir_op_ffract) ++ffract_ops;
+                  if (alu->op == nir_op_bf2f) ++bf2f_ops;
+                  if (alu->op == nir_op_frem) ++frem_ops;
+                  if (alu->op == nir_op_fexp2) ++fexp2_ops;
+                  if (alu->op == nir_op_fsqrt) ++fsqrt_ops;
+                  if (alu->op == nir_op_f2f16 || alu->op == nir_op_f2f32 ||
+                      (alu->def.bit_size == 16u &&
+                       nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type) == nir_type_float &&
+                       alu->op != nir_op_f2bf)) {
+                     ++fp16_alu_ops;
+                  }
                } else if (ins->type == nir_instr_type_intrinsic) {
                   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
                   const nir_intrinsic_op op = intr->intrinsic;
@@ -1052,11 +1064,52 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          ralloc_free(vb.shader);
          GM_CHECK(pipe.ok && pipe.fs.ok && !pipe.fs.code.empty(),
                   ("fs_sample_pos_and_signed_short compile failed: " + pipe.error).c_str());
+      } else if (ep.func_name == "bf16_extended_math_kernel") {
+         GM_CHECK(bf2f_ops >= 10u && fp16_alu_ops == 0u && frem_ops >= 1u &&
+                      fexp2_ops >= 1u && fsqrt_ops >= 1u && fround_even_ops >= 2u,
+                  "bf16 extended math/subgroup ops must promote via nir_bf2f with zero FP16 ALU ops and period-1 tanpi");
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         aopts.requires_simdgroup_32 = true;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("bf16_extended_math_kernel ACO failed: " + ares.error).c_str());
+         GM_CHECK(!contains(ares.disasm, "_f16"),
+                  ("bf16_extended_math_kernel must emit zero FP16 ISA instructions:\n" + ares.disasm).c_str());
+      } else if (ep.func_name == "void_buf_write_vs") {
+         GM_CHECK(out.nir->info.stage == MESA_SHADER_VERTEX && stores == 1u,
+                  "void_buf_write_vs must lower as vertex stage preserving buffer write");
+         GmGfxCompileOptions gopts;
+         gopts.family = rad.family;
+         gopts.enable_ngg_culling = true;
+         GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(out.nir, nullptr, &rad, gopts);
+         GM_CHECK(pipe.ok && pipe.vs.ok && !pipe.vs.code.empty(),
+                  ("void_buf_write_vs compile failed: " + pipe.error).c_str());
+         GM_CHECK(!pipe.io_link.ngg_culling_enabled && pipe.io_link.vs_out_count == 0u,
+                  "void_buf_write_vs must disable NGG culling and emit zero param exports");
+         GM_CHECK(contains(pipe.vs.disasm, "global_store") &&
+                      has_exp_target(pipe.vs.disasm, "pos0") &&
+                      has_exp_target(pipe.vs.disasm, "prim"),
+                  ("void_buf_write_vs must preserve global_store and emit valid NGG pos0/prim exports:\n" +
+                   pipe.vs.disasm).c_str());
+      } else if (ep.func_name == "void_noop_vs") {
+         GM_CHECK(out.nir->info.stage == MESA_SHADER_VERTEX, "void_noop_vs must lower as vertex stage");
+         GmGfxCompileOptions gopts;
+         gopts.family = rad.family;
+         gopts.enable_ngg_culling = true;
+         GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(out.nir, nullptr, &rad, gopts);
+         GM_CHECK(pipe.ok && pipe.vs.ok && !pipe.vs.code.empty(),
+                  ("void_noop_vs compile failed: " + pipe.error).c_str());
+         GM_CHECK(!pipe.io_link.ngg_culling_enabled &&
+                      has_exp_target(pipe.vs.disasm, "pos0") &&
+                      has_exp_target(pipe.vs.disasm, "prim"),
+                  ("void_noop_vs must disable NGG culling and emit valid NGG pos0/prim exports:\n" +
+                   pipe.vs.disasm).c_str());
       }
       ralloc_free(out.nir);
       ++seen;
    }
-   GM_CHECK(seen == 12u, "all binding regression entry points");
+   GM_CHECK(seen == 15u, "all binding regression entry points");
    return true;
 }
 
