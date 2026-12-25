@@ -1087,12 +1087,18 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    aco_opts.compiler_info = &rad_info->compiler_info;
    aco_opts.record_asm = opts.record_asm;
    aco_opts.record_ir = opts.record_ir;
-   /* Match RADV (radv_shader.c): run LDS-using compute shaders in CU mode (wgp_mode=false)
-    * so each CU owns its full 64 KiB LDS bank without WGP contention. Keep WGP mode when
-    * indirect RT callees are present so caller/callee modes match. */
+   /* Restrict CU mode (wgp_mode=false) to small-LDS (<= 32 KiB) Wave64 non-WMMA compute
+    * shaders without indirect RT callees. Keep WGP mode on Wave32, cooperative-matrix (WMMA),
+    * and > 32 KiB LDS shaders: live GFX12 4096^3 GEMM benchmarks showed CU mode regresses
+    * Wave32 WMMA throughput by 14-16% (52.00 vs 60.43 TFLOPS FP16, 49.10 vs 55.60 FP32-acc)
+    * by halving per-WGP LDS/SIMD occupancy. */
    const bool cu_mode_lds =
        gm_mesa_opt_env_enabled("GARNET_COMPUTE_CU_MODE_LDS", "GARNET_NO_COMPUTE_CU_MODE_LDS");
-   aco_opts.wgp_mode = !(cu_mode_lds && nir->info.shared_size > 0u && rt_res.indirect_call_count == 0u);
+   const bool allow_cu_mode =
+       cu_mode_lds && nir->info.shared_size > 0u && nir->info.shared_size <= 32768u &&
+       wave_size == 64u && !nir->info.cs.has_cooperative_matrix &&
+       rt_res.indirect_call_count == 0u;
+   aco_opts.wgp_mode = !allow_cu_mode;
    aco_opts.family = rad_info->family;
    aco_opts.gfx_level = rad_info->gfx_level;
 

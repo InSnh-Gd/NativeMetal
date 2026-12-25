@@ -1767,7 +1767,7 @@ test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
                           const char *family_name)
 {
    auto compile_with_env = [&](const char *env_name, const char *env_val, nir_shader *s,
-                               bool record_asm) {
+                               bool record_asm, bool force_wave32 = false) {
       const char *prev = env_name ? std::getenv(env_name) : nullptr;
       std::string saved = prev ? prev : "";
       if (env_name && env_val)
@@ -1777,6 +1777,7 @@ test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
       gm_aco_compute_compile_options copts;
       copts.family = rad_info.family;
       copts.record_asm = record_asm;
+      copts.requires_simdgroup_32 = force_wave32;
       GmAcoComputeResult res = gm_mesa_compile_compute_nir_gfx12(s, &rad_info, copts);
       if (env_name) {
          if (prev)
@@ -1787,11 +1788,12 @@ test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
       return res;
    };
 
-   /* 1. Compute CU-mode for LDS shaders (wgp_mode = !uses_lds) + GARNET_COMPUTE_CU_MODE_LDS=0 */
+   /* 1. Compute CU-mode only for small-LDS (<= 32 KiB) Wave64 non-WMMA shaders + GARNET_COMPUTE_CU_MODE_LDS=0;
+    *    keep WGP mode on Wave32 and > 32 KiB LDS shaders to preserve full GFX12 WGP occupancy. */
    {
-      auto make_cs = [&](bool with_lds) {
+      auto make_cs = [&](uint32_t shared_bytes) {
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
-                                                        with_lds ? "lds_cu_cs" : "nolds_wgp_cs");
+                                                        shared_bytes ? "lds_cu_cs" : "nolds_wgp_cs");
          b.shader->info.workgroup_size[0] = 64;
          b.shader->info.workgroup_size[1] = 1;
          b.shader->info.workgroup_size[2] = 1;
@@ -1799,8 +1801,8 @@ test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
          nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
          nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2)));
          nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
-         if (with_lds) {
-            b.shader->info.shared_size = 256u;
+         if (shared_bytes > 0u) {
+            b.shader->info.shared_size = shared_bytes;
             nir_def *laddr = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
             nir_store_shared(&b, v, laddr, .write_mask = 1, .align_mul = 4);
             nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
@@ -1810,7 +1812,7 @@ test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
          nir_store_global(&b, v, nir_iadd_imm(&b, addr, 1024), .write_mask = 1, .align_mul = 4);
          return b.shader;
       };
-      nir_shader *s_nolds = make_cs(false);
+      nir_shader *s_nolds = make_cs(0u);
       GmAcoComputeResult r_nolds = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", nullptr, s_nolds, false);
       ralloc_free(s_nolds);
       if (!r_nolds.ok || !r_nolds.config.wgp_mode) {
@@ -1818,19 +1820,35 @@ test_radv_gfx12_perf_pack(const struct radeon_info &rad_info,
          return 1;
       }
 
-      nir_shader *s_lds = make_cs(true);
+      nir_shader *s_lds = make_cs(256u);
       GmAcoComputeResult r_lds = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", nullptr, s_lds, false);
       ralloc_free(s_lds);
       if (!r_lds.ok || r_lds.config.wgp_mode) {
-         std::fprintf(stderr, "FAIL: %s LDS compute must select CU mode (wgp_mode=false)\n", family_name);
+         std::fprintf(stderr, "FAIL: %s small-LDS Wave64 compute must select CU mode (wgp_mode=false)\n", family_name);
          return 1;
       }
 
-      nir_shader *s_lds_off = make_cs(true);
+      nir_shader *s_lds_off = make_cs(256u);
       GmAcoComputeResult r_lds_off = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", "0", s_lds_off, false);
       ralloc_free(s_lds_off);
       if (!r_lds_off.ok || !r_lds_off.config.wgp_mode) {
          std::fprintf(stderr, "FAIL: %s GARNET_COMPUTE_CU_MODE_LDS=0 must restore wgp_mode=true\n", family_name);
+         return 1;
+      }
+
+      nir_shader *s_lds_w32 = make_cs(256u);
+      GmAcoComputeResult r_lds_w32 = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", nullptr, s_lds_w32, false, true);
+      ralloc_free(s_lds_w32);
+      if (!r_lds_w32.ok || r_lds_w32.wave_size != 32u || !r_lds_w32.config.wgp_mode) {
+         std::fprintf(stderr, "FAIL: %s Wave32 LDS compute must keep wgp_mode=true\n", family_name);
+         return 1;
+      }
+
+      nir_shader *s_lds_big = make_cs(40960u);
+      GmAcoComputeResult r_lds_big = compile_with_env("GARNET_COMPUTE_CU_MODE_LDS", nullptr, s_lds_big, false);
+      ralloc_free(s_lds_big);
+      if (!r_lds_big.ok || !r_lds_big.config.wgp_mode) {
+         std::fprintf(stderr, "FAIL: %s >32 KiB LDS compute must keep wgp_mode=true\n", family_name);
          return 1;
       }
    }
