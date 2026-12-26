@@ -161,7 +161,13 @@ lower_vs_vertex_inputs(nir_shader *vs_nir,
 
       nir_def *byte_off64 = nir_iadd_imm(&b, nir_imul(&b, nir_u2u64(&b, elem_idx), nir_u2u64(&b, stride)),
                                          attr->offset);
-      nir_def *val = emit_bounded_vertex_fetch(b, attr->format, buf_va, buf_len, byte_off64);
+      /* Keep NIR's VMEM alignment contract exact for packed/interleaved vertex buffers. */
+      uint32_t fetch_align_mul = 1u;
+      uint32_t fetch_align_offset = 0u;
+      vertex_fetch_alignment(attr->offset, layout.stride, layout.dynamic_stride,
+                             fetch_align_mul, fetch_align_offset);
+      nir_def *val = emit_bounded_vertex_fetch(b, attr->format, buf_va, buf_len, byte_off64,
+                                               fetch_align_mul, fetch_align_offset);
 
       const unsigned comp_off = nir_intrinsic_component(intr);
       const unsigned nc = intr->def.num_components;

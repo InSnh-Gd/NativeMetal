@@ -351,14 +351,18 @@ build_color_format_masks(const std::array<GmColorAttachmentFormat, kGmGfx12MaxCo
       if (fmts[i] == GM_COLOR_FMT_RGB10A2_UINT)
          out_is_int10 |= static_cast<uint8_t>(1u << i);
    }
+   /* Dual-source export 0/1 always share target-0's format. Derive the second
+    * format from target 0 before filling missing exports, so source-1-only
+    * shaders on integer/32-bit targets keep that target's format. */
+   const uint32_t target0_nib = gm_gfx12_spi_col_format_for(fmts[0], alpha_to_coverage);
    const bool writes_col0 =
        (outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DATA0) | BITFIELD64_BIT(FRAG_RESULT_COLOR))) != 0;
    const bool writes_dual1 = (outputs_written & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND)) != 0;
    if (dual_src_blend && (writes_col0 || writes_dual1)) {
-      uint32_t c0 = spi_col & 0xFu;
-      if (c0 == V_028654_SPI_SHADER_ZERO)
-         c0 = V_028654_SPI_SHADER_FP16_ABGR;
-      spi_col = (spi_col & ~0xFFu) | c0 | (c0 << 4u);
+      const uint32_t c0 =
+          target0_nib == V_028654_SPI_SHADER_ZERO ? V_028654_SPI_SHADER_FP16_ABGR : target0_nib;
+      const uint32_t c1 = c0;
+      spi_col = (spi_col & ~0xFFu) | c0 | (c1 << 4u);
    }
    return spi_col;
 }
@@ -396,7 +400,10 @@ refresh_fs_outputs_after_ps_early(const nir_shader *fs_nir,
        io_link.fs_writes_depth, io_link.fs_writes_stencil, io_link.fs_writes_sample_mask,
        mrtz_alpha);
 
-   uint32_t z_order = V_02806C_EARLY_Z_THEN_LATE_Z;
+   uint32_t z_order =
+       (io_link.fs_early_z || !io_link.fs_writes_memory)
+           ? V_02806C_EARLY_Z_THEN_LATE_Z
+           : V_02806C_LATE_Z;
    uint32_t cons_z = V_02806C_EXPORT_ANY_Z;
    if (io_link.fs_writes_depth) {
       if (fs_nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_GREATER) {
@@ -407,11 +414,11 @@ refresh_fs_outputs_after_ps_early(const nir_shader *fs_nir,
          z_order = V_02806C_EARLY_Z_THEN_RE_Z;
       } else {
          cons_z = V_02806C_EXPORT_ANY_Z;
-         z_order = V_02806C_LATE_Z;
+         z_order = (io_link.fs_early_z || !io_link.fs_writes_memory)
+                      ? V_02806C_EARLY_Z_THEN_LATE_Z
+                      : V_02806C_LATE_Z;
       }
    }
-   if (io_link.fs_writes_memory)
-      z_order = V_02806C_LATE_Z;
    if (io_link.fs_early_z)
       z_order = V_02806C_EARLY_Z_THEN_LATE_Z;
 
@@ -528,7 +535,9 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
    out_link->vs_writes_layer = (per_vertex & VARYING_BIT_LAYER) != 0;
    out_link->vs_writes_viewport = (per_vertex & VARYING_BIT_VIEWPORT) != 0;
    out_link->spi_shader_idx_format =
-       (per_prim & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) ? V_028708_SPI_SHADER_2COMP : V_028708_SPI_SHADER_1COMP;
+       (per_prim & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_SHADING_RATE))
+           ? V_028708_SPI_SHADER_2COMP
+           : V_028708_SPI_SHADER_1COMP;
    out_link->metal_dx_clip_space_z = true;
    out_link->metal_y_flip_viewport = !opts.flip_y_in_vs;
 
@@ -564,13 +573,14 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       pos_fmt |= S_02864C_POS3_EXPORT_FORMAT(V_02864C_SPI_SHADER_4COMP);
    out_link->spi_shader_pos_format = pos_fmt;
 
-   /* Deterministic pre-raster output parameter slot assignment (VARYING_SLOT_VAR0..VAR31, etc.) */
+   /* Deterministic pre-raster output parameter slot assignment matching RADV:
+    * per-vertex parameters, implicit primitive ID, clip/cull vectors, then
+    * per-primitive parameters after the reserved hardware slot. */
    uint32_t param_count = 0;
-   uint64_t param_mask = vs_written & ~(VARYING_BIT_POS | VARYING_BIT_PSIZ | VARYING_BIT_LAYER |
-                                        VARYING_BIT_VIEWPORT | VARYING_BIT_CLIP_DIST0 |
-                                        VARYING_BIT_CLIP_DIST1 | VARYING_BIT_CULL_DIST0 |
-                                        VARYING_BIT_CULL_DIST1 | VARYING_BIT_PRIMITIVE_INDICES |
-                                        VARYING_BIT_PRIMITIVE_COUNT | VARYING_BIT_CULL_PRIMITIVE);
+   uint64_t param_mask = vs_written & ~(VARYING_BIT_POS | VARYING_BIT_PSIZ |
+                                        VARYING_BIT_LAYER | VARYING_BIT_PRIMITIVE_INDICES |
+                                        VARYING_BIT_PRIMITIVE_COUNT |
+                                        VARYING_BIT_CULL_PRIMITIVE);
 
    if (fs_nir) {
       const uint64_t fs_reads = fs_nir->info.inputs_read;
@@ -581,40 +591,52 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       param_mask &= fs_reads;
    }
 
-   for (unsigned slot = 0; slot < 64u; ++slot) {
-      if ((param_mask & ~per_prim & (UINT64_C(1) << slot)) == 0)
-         continue;
-      if (param_count >= kGmGfx12MaxPsInputs) {
+   auto assign_param = [&](unsigned slot, uint32_t &index) -> bool {
+      if (index >= kGmGfx12MaxPsInputs) {
          if (out_err)
             *out_err = "VS parameter export count exceeds 32 GFX12 attribute slots";
          return false;
       }
-      out_link->vs_output_param_offset[slot] = static_cast<uint8_t>(param_count++);
-   }
-   if (out_link->vs_exports_prim_id) {
-      if (param_count >= kGmGfx12MaxPsInputs) {
-         if (out_err)
-            *out_err = "VS parameter export count exceeds 32 slots with primitive_id";
+      out_link->vs_output_param_offset[slot] = static_cast<uint8_t>(index++);
+      return true;
+   };
+
+   const uint64_t ccdist_mask =
+       param_mask & (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+                     VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1);
+   const uint64_t per_vertex_mask = param_mask & ~per_prim & ~ccdist_mask;
+   const uint64_t per_prim_mask = param_mask & per_prim & ~ccdist_mask;
+
+   for (unsigned slot = 0; slot < 64u; ++slot) {
+      if ((per_vertex_mask & (UINT64_C(1) << slot)) == 0)
+         continue;
+      if (!assign_param(slot, param_count))
          return false;
-      }
-      out_link->vs_output_param_offset[VARYING_SLOT_PRIMITIVE_ID] = static_cast<uint8_t>(param_count++);
+   }
+   if (out_link->vs_exports_prim_id &&
+       out_link->vs_output_param_offset[VARYING_SLOT_PRIMITIVE_ID] == AC_EXP_PARAM_UNDEFINED) {
+      if (!assign_param(VARYING_SLOT_PRIMITIVE_ID, param_count))
+         return false;
+   }
+   for (unsigned slot = 0; slot < 64u; ++slot) {
+      if ((ccdist_mask & (UINT64_C(1) << slot)) == 0)
+         continue;
+      if (!assign_param(slot, param_count))
+         return false;
    }
 
    /* Per-primitive attributes follow the per-vertex ones, after the slot the hardware always
     * reserves for a vertex attribute. */
    const uint32_t vertex_params = param_count;
    for (unsigned slot = 0; slot < 64u; ++slot) {
-      if ((param_mask & per_prim & (UINT64_C(1) << slot)) == 0)
+      if ((per_prim_mask & (UINT64_C(1) << slot)) == 0)
          continue;
       param_count = std::max(param_count, 1u);
-      if (param_count >= kGmGfx12MaxPsInputs) {
-         if (out_err)
-            *out_err = "mesh parameter export count exceeds 32 GFX12 attribute slots";
+      if (!assign_param(slot, param_count))
          return false;
-      }
-      out_link->vs_output_param_offset[slot] = static_cast<uint8_t>(param_count++);
    }
-   const uint32_t prim_params = (param_mask & per_prim) ? param_count - std::max(vertex_params, 1u) : 0u;
+   const uint32_t prim_params =
+       per_prim_mask ? param_count - std::max(vertex_params, 1u) : 0u;
 
    out_link->vs_out_count = param_count;
    out_link->vs_attr_ring_stride_bytes = 16u * std::max<uint32_t>(1u, param_count);
@@ -622,6 +644,7 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
    /* Build FS input mapping (SPI_PS_INPUT_CNTL_0..N-1) matching ac_nir_get_io_driver_location */
    uint32_t num_ps_inputs = 0;
    if (fs_nir) {
+      const uint64_t fs_reads = fs_nir->info.inputs_read;
       /* Track flat-shaded vs interpolated inputs per slot. With Mesa 27
        * nir_opt_varyings + nir_io_mix_convergent_flat_with_interpolated, a
        * convergent flat scalar can be packed into an interpolated vec4 slot;
@@ -648,7 +671,6 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
          }
       }
 
-      const uint64_t fs_reads = fs_nir->info.inputs_read;
       out_link->fs_uses_point_coord = (fs_reads & VARYING_BIT_PNTC) != 0;
       out_link->fs_uses_front_face = BITSET_TEST(fs_nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE);
       out_link->fs_uses_sample_id = BITSET_TEST(fs_nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
@@ -669,7 +691,8 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       out_link->fs_alpha_to_coverage = opts.alpha_to_coverage;
 
       for (unsigned slot = 0; slot < 64u; ++slot) {
-         if ((fs_reads & (UINT64_C(1) << slot)) == 0)
+         const uint64_t slot_bit = UINT64_C(1) << slot;
+         if ((fs_reads & slot_bit) == 0)
             continue;
          if (slot == VARYING_SLOT_LAYER)
             continue;
@@ -686,9 +709,9 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
             cntl = S_028664_OFFSET(AC_EXP_PARAM_DEFAULT_VAL_0000 & 0x3Fu) |
                    S_028664_PT_SPRITE_TEX(1u) |
                    S_028664_DEFAULT_VAL(0u);
-         } else if (out_link->vs_output_param_offset[slot] != AC_EXP_PARAM_UNDEFINED) {
+         } else if (out_link->vs_output_param_offset[slot] != AC_EXP_PARAM_UNDEFINED &&
+                    (slot < VARYING_SLOT_VAR0 || (vs_written & slot_bit) != 0)) {
             const uint32_t vs_off = out_link->vs_output_param_offset[slot];
-            const uint64_t slot_bit = UINT64_C(1) << slot;
             const bool is_per_prim = (per_prim & slot_bit) != 0;
             const bool is_flat =
                 (((flat_inputs_mask & slot_bit) != 0) && ((interp_inputs_mask & slot_bit) == 0)) ||

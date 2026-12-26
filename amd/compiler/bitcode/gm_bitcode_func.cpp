@@ -601,8 +601,10 @@ bool BitcodeParser::parse_function_block(unsigned abbrev_w, size_t end_pos, std:
                         inst.kind = InstKind::Fence;
                         // LLVM bitcode FUNC_CODE_INST_FENCE: [ordering, synchscope]
                         // ordering: 0=NotAtomic, 1=Unordered, 2=Monotonic(Relaxed), 3=Acquire,
-                        //           4=Release, 5=AcqRel, 6=SeqCst
-                        // synchscope: 0=singlethread, 1=cross-thread (system/device)
+                        //           4=Release, 5=AcqRel, 6=SeqCst.
+                        // synchscope: 0=singlethread, 1=system; 2+ are module sync-scope table IDs.
+                        // AIR doesn't encode named sync-scope tables in this frontend; unset entries
+                        // conservatively resolve to system/device scope.
                         inst.opcode = rec.vals.size() > 0 ? static_cast<uint32_t>(rec.vals[0]) : 6u;
                         inst.flags  = rec.vals.size() > 1 ? static_cast<uint32_t>(rec.vals[1]) : 1u;
                         return emit_inst(std::move(inst), false, false);
@@ -628,6 +630,11 @@ bool BitcodeParser::parse_function_block(unsigned abbrev_w, size_t end_pos, std:
                         inst.kind = InstKind::AtomicRmw;
                         inst.type_id = val_tid;
                         inst.opcode = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 0;
+                        // Preserve volatility, ordering, and synchronization scope as
+                        // [val, vol, order, syncscope, ...] for AIR-to-NIR lowering.
+                        if (idx < rec.vals.size()) inst.flags |= (rec.vals[idx++] != 0) ? 1u : 0u;
+                        inst.aux_type_id = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 6u;
+                        inst.br_true_bb = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 1u;
                         inst.operands = {ptr, val};
                         return emit_inst(std::move(inst), true, false);
                     }
@@ -641,6 +648,46 @@ bool BitcodeParser::parse_function_block(unsigned abbrev_w, size_t end_pos, std:
                         }
                         bool fwd = false;
                         const uint32_t nw = resolve_rel_val(cur_vid, rec.vals[idx++], fwd);
+                        const size_t field_start = idx;
+                        if (idx + 3 > rec.vals.size()) {
+                            e = "INST_CMPXCHG missing ordering or scope";
+                            return false;
+                        }
+                        // LLVM bitcode layout after ptr/cmp/new:
+                        //   OLD: [vol, success_ordering, syncscope, failure_ordering?, weak?]
+                        //   NEW: [vol, success_ordering, syncscope, failure_ordering, weak, align?]
+                        // Failure ordering is present only when the record is long enough to
+                        // contain it; otherwise derive the strongest legal failure ordering.
+                        const bool is_volatile = rec.vals[idx++] != 0;
+                        const uint32_t success_ordering = static_cast<uint32_t>(rec.vals[idx++]);
+                        const uint32_t sync_scope = static_cast<uint32_t>(rec.vals[idx++]);
+                        if (success_ordering <= 1u || success_ordering > 6u) {
+                            e = "INST_CMPXCHG invalid success ordering";
+                            return false;
+                        }
+                        const bool has_failure_ordering =
+                            (rec.code == FN_INST_CMPXCHG)
+                                ? (rec.vals.size() - field_start >= 4u)
+                                : (rec.vals.size() - field_start >= 4u);
+                        uint32_t failure_ordering = 2u;
+                        if (has_failure_ordering) {
+                            failure_ordering = static_cast<uint32_t>(rec.vals[idx++]);
+                        } else {
+                            switch (success_ordering) {
+                                case 3u:
+                                case 5u:
+                                case 6u:
+                                    failure_ordering = 3u;
+                                    break;
+                                default:
+                                    failure_ordering = 2u;
+                                    break;
+                            }
+                        }
+                        if (failure_ordering <= 1u || failure_ordering > 6u) {
+                            e = "INST_CMPXCHG invalid failure ordering";
+                            return false;
+                        }
                         // Result is { val_type, i1 }
                         uint32_t i1_tid = 0;
                         for (uint32_t t = 0; t < mod_.types.size(); ++t) {
@@ -657,6 +704,10 @@ bool BitcodeParser::parse_function_block(unsigned abbrev_w, size_t end_pos, std:
                         inst.kind = InstKind::CmpXchg;
                         inst.type_id = res_tid;
                         inst.operands = {ptr, cmp, nw};
+                        inst.is_volatile = is_volatile;
+                        inst.opcode = success_ordering;
+                        inst.aux_type_id = failure_ordering;
+                        inst.br_true_bb = sync_scope;
                         return emit_inst(std::move(inst), true, false);
                     }
                     default:

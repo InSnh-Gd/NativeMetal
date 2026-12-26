@@ -196,7 +196,7 @@ struct GmGfxIoLinkInfo {
    uint32_t spi_ps_input_addr = 0;
    uint32_t spi_ps_in_control = 0;
    uint32_t spi_interp_control_0 = 0;
-   uint32_t spi_shader_idx_format = 1; /* 1COMP; 2COMP when a mesh writes layer/viewport per primitive */
+   uint32_t spi_shader_idx_format = 1; /* V_028708_SPI_SHADER_{1,2}COMP */
    uint32_t spi_shader_pos_format = 0;
    uint32_t spi_shader_z_format = 0;
    uint32_t spi_shader_col_format = 0;

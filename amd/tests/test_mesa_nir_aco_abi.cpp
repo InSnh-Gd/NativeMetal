@@ -159,6 +159,11 @@ verify_family(enum radeon_family family, const char *family_name, const std::str
                       compiled.config.lds_size, compiled.config.scratch_bytes_per_wave);
          return 1;
       }
+      if (compiled.tgid_xyz_mask != 0x7u || compiled.tidig_comp_cnt != 0u) {
+         std::fprintf(stderr, "FAIL: %s unexpected compute sysval setup: tgid_mask=0x%x tidig=%u\n",
+                      family_name, compiled.tgid_xyz_mask, compiled.tidig_comp_cnt);
+         return 1;
+      }
       const bool has_store =
           compiled.disasm.find("global_store_dword") != std::string::npos ||
           compiled.disasm.find("global_store_b32") != std::string::npos;

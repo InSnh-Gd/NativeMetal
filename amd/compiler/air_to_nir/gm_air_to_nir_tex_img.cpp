@@ -436,6 +436,48 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             nir_def *sample0 = nir_imm_int(&b_, 0);
             nir_def *h = opts_.bindless ? make_tex_bindless_handle(tex_ptr)
                                         : nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index));
+            // AIR texture atomics use the following trailing operands:
+            //   fetch/exchange: ..., texel, order, access
+            //   compare-exchange: ..., expected, desired, success, failure, access
+            // Historical Metal 1 producers may omit order/access entirely.
+            const size_t sync_start = data_idx + (is_cmpxchg ? 2u : 1u);
+            const size_t expected_sync_fields = is_cmpxchg ? 3u : 2u;
+            const size_t actual_sync_fields =
+                args.size() >= sync_start ? args.size() - sync_start : 0u;
+            uint64_t memory_order = 0u;
+            uint64_t failure_order = 0u;
+            // AIR does not carry an explicit scope operand on texture atomics: names name
+            // explicit memory order only, matching Apple's AIR and Metal 4 lowering.
+            mesa_scope nir_scope = SCOPE_DEVICE;
+            if (actual_sync_fields == expected_sync_fields) {
+                if (!eval_const_u64(args[sync_start].ssa, memory_order) || memory_order > 5u) {
+                    return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                name + " requires constant texture atomic memory order");
+                }
+                if (is_cmpxchg) {
+                    if (!eval_const_u64(args[sync_start + 1u].ssa, failure_order) ||
+                        failure_order > 5u) {
+                        return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    name + " requires constant texture atomic failure order");
+                    }
+                }
+            } else if (actual_sync_fields != 0u) {
+                return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            name + " has unexpected texture atomic synchronization operands");
+            }
+            const bool release = memory_order == 3u || memory_order == 4u || memory_order == 5u;
+            const bool acquire = memory_order == 2u || memory_order == 4u || memory_order == 5u ||
+                                 (is_cmpxchg &&
+                                  (failure_order == 2u || failure_order == 4u || failure_order == 5u));
+            auto emit_memory_barrier = [&](nir_memory_semantics semantics, mesa_scope scope) {
+                if (scope <= SCOPE_INVOCATION) return;
+                struct _nir_barrier_indices bidx{};
+                bidx.execution_scope = SCOPE_NONE;
+                bidx.memory_scope = scope;
+                bidx.memory_modes = nir_var_image;
+                bidx.memory_semantics = semantics;
+                _nir_build_barrier(&b_, bidx);
+            };
             auto atomic_pipe_format = [&](uint32_t bits) -> enum pipe_format {
                 if (bits == 32u) return is_signed ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT;
                 if (bits == 64u) return is_signed ? PIPE_FORMAT_R64_SINT : PIPE_FORMAT_R64_UINT;
@@ -452,6 +494,10 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 if (afmt == PIPE_FORMAT_NONE || cmp_s->bit_size != val_s->bit_size) {
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported texture atomic bit size");
                 }
+                if (release)
+                    emit_memory_barrier(static_cast<nir_memory_semantics>(
+                                            NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE),
+                                        nir_scope);
                 if (opts_.bindless) {
                     struct _nir_bindless_image_atomic_swap_indices aidx{};
                     aidx.image_dim = dim;
@@ -469,6 +515,10 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                     aidx.atomic_op = nir_atomic_op_cmpxchg;
                     old_scalar = _nir_build_image_atomic_swap(&b_, cmp_s->bit_size, h, coord, sample0, cmp_s, val_s, aidx);
                 }
+                if (acquire)
+                    emit_memory_barrier(static_cast<nir_memory_semantics>(
+                                            NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE),
+                                        nir_scope);
             } else {
                 if (data_idx >= args.size() || !args[data_idx].ssa) {
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing data operand");
@@ -479,6 +529,10 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                     return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported texture atomic bit size");
                 }
                 if (contains(name, "_sub_")) val_s = nir_ineg(&b_, val_s);
+                if (release)
+                    emit_memory_barrier(static_cast<nir_memory_semantics>(
+                                            NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE),
+                                        nir_scope);
                 if (opts_.bindless) {
                     struct _nir_bindless_image_atomic_indices aidx{};
                     aidx.image_dim = dim;
@@ -496,6 +550,10 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                     aidx.atomic_op = aop;
                     old_scalar = _nir_build_image_atomic(&b_, val_s->bit_size, h, coord, sample0, val_s, aidx);
                 }
+                if (acquire)
+                    emit_memory_barrier(static_cast<nir_memory_semantics>(
+                                            NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE),
+                                        nir_scope);
             }
             out.type_id = inst.type_id;
             if (dnc > 1u) {
@@ -1105,6 +1163,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                         if (is_lod_const) {
                             op = nir_texop_txl;
                             lod_val = val ? val : nir_imm_float(&b_, 0.0f);
+                            if (ml) min_lod_val = ml;
                         } else {
                             if (val && !is_const_zero_vec(val)) {
                                 op = nir_texop_txb;
@@ -1122,6 +1181,11 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
 
             auto emit_sample_tex = [&](nir_texop emit_op, nir_def *emit_lod, nir_def *emit_bias,
                                        nir_def *emit_min_lod) -> nir_def * {
+                if (emit_op == nir_texop_txl && emit_min_lod) {
+                    emit_lod = nir_fmax(&b_, emit_lod ? emit_lod : nir_imm_float(&b_, 0.0f),
+                                        emit_min_lod);
+                    emit_min_lod = nullptr;
+                }
                 if ((emit_op == nir_texop_tex || emit_op == nir_texop_txb) &&
                     entry_.stage != AirStage::Fragment) {
                     emit_op = nir_texop_txl;
@@ -1163,7 +1227,8 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             nir_def *color_res = nullptr;
             if (dyn_is_lod) {
                 nir_if *nif = nir_push_if(&b_, dyn_is_lod);
-                nir_def *then_res = emit_sample_tex(nir_texop_txl, dyn_lod_or_bias, nullptr, nullptr);
+                nir_def *then_res =
+                    emit_sample_tex(nir_texop_txl, dyn_lod_or_bias, nullptr, min_lod_val);
                 nir_push_else(&b_, nif);
                 nir_def *else_res = (!is_const_zero_vec(dyn_lod_or_bias))
                                         ? emit_sample_tex(nir_texop_txb, nullptr, dyn_lod_or_bias, min_lod_val)

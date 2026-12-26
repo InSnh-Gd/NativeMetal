@@ -102,6 +102,19 @@ static constexpr uint32_t kGmTier2HeapCountUnit = 16u;
 static constexpr uint32_t kGmStageTableNumWorkgroupsOffset = 416u;
 static constexpr uint32_t kGmStageTableLocalSizeOffset = 432u;
 static constexpr uint32_t kGmStageTableTotalBytes = 448u;
+/*
+ * Folded indirect-grid ABI:
+ *   A pre-pass dispatches the fold variant as 1D X workgroups and stores the
+ *   real 3D workgroup counts (gx, gy, gz) as three u32 values at
+ *   stage_table_va + kGmStageTableNumWorkgroupsOffset (416).  The fold variant
+ *   derives
+ *     3D workgroup ID = (id % gx, (id / gx) % gy, id / (gx * gy))
+ *   from hardware 1D workgroup ID `id`, exposes (gx, gy, gz) to
+ *   nir_intrinsic_load_num_workgroups, and early-returns when
+ *   id >= gx * gy * gz.
+ */
+static constexpr uint32_t kGmFoldedIndirectGridNumWorkgroupsOffset =
+    kGmStageTableNumWorkgroupsOffset;
 
 /*
  * GFX12 compute User-Data SGPR ABI (16 user SGPRs s[0..15]):
@@ -125,6 +138,7 @@ struct gm_gfx12_compute_args {
    bool uses_tg_size_sgpr = false;
    bool uses_stage_table = false;
    bool uses_tier2_heap = false;
+   bool uses_buffer_lengths = false;
    /* Memory reached through pointers or resource IDs loaded from memory. */
    bool reads_memory_pointers = false;
    bool writes_memory_pointers = false;
@@ -178,6 +192,9 @@ struct gm_aco_compute_compile_options {
    bool gfx12_cs_private_stack_opt = true;
    bool partial_threadgroups = false;
    bool dynamic_workgroup_size = false; /* ICB: runtime tg size + stage-table tail guard */
+   /* 1D-folded indirect compute variant (real gx/gy/gz stored at
+    * kGmFoldedIndirectGridNumWorkgroupsOffset; default false keeps existing callers unchanged). */
+   bool fold_indirect_grid = false;
    bool enable_inline_buffer_sgprs = true;
    bool enable_wmma_coalesce = true; /* Kill-switch: GARNET_NO_SIMD_WMMA=1 sets false */
    bool enable_lds_read_b128 = true; /* Kill-switch: allow 16B-aligned ds_read_b128 on GFX12 */
@@ -202,13 +219,25 @@ struct gm_aco_compiled_shader {
    bool uses_tg_size_sgpr = false;
    bool uses_stage_table = false;
    bool uses_tier2_heap = false;
+   /* Hardware workgroup/local-ID setup; conservative defaults preserve old callers. */
+   uint32_t tgid_xyz_mask = 0x7u;
+   uint32_t tidig_comp_cnt = 2u;
+   /* True whenever lowered NIR queries nir_intrinsic_get_ssbo_size, including
+    * buffer == nullptr lowering; the runtime must allocate the full stage-table
+    * slot so buffer lengths at kGmStageTableBufferLengthBase (+512) are valid. */
+   bool uses_buffer_lengths = false;
    /* Memory reached through pointers or resource IDs loaded from memory. */
    bool reads_memory_pointers = false;
    bool writes_memory_pointers = false;
    /* Software partial_threadgroups reflection metadata (never hardware PARTIAL_TG_EN) */
    bool uses_grid_tiles = false;
    bool has_partial_tg_guard = false;
+   bool folded_indirect_grid = false;
    uint32_t lowered_workgroup_size[3] = {0, 0, 0};
+   /* GFX12 LDS allocation size in 512-byte hardware blocks after rounding raw
+    * ACO LDS bytes up to the 1 KiB GFX10.3+/GFX12 allocation granularity. */
+   uint32_t lds_allocation_bytes = 0;
+   uint32_t lds_allocation_blocks = 0;
    /* Hardware Ray Tracing lowering reflection metadata */
    gm_gfx12_rt_lower_result rt = {};
    std::vector<uint32_t> code;
@@ -335,6 +364,17 @@ bool gm_mesa_lower_partial_threadgroups(nir_shader *nir,
 bool gm_mesa_lower_dynamic_workgroup_size(nir_shader *nir,
                                           const struct ac_shader_args *args,
                                           struct ac_arg stage_table_va_arg);
+
+/*
+ * Lower the folded indirect-grid compute variant during compute NIR lowering:
+ *   - stage_table_va + kGmFoldedIndirectGridNumWorkgroupsOffset holds real (gx, gy, gz).
+ *   - load_workgroup_id computes (id % gx, (id / gx) % gy, id / (gx * gy)).
+ *   - load_num_workgroups returns the real stored (gx, gy, gz).
+ *   - the original entry body is guarded so linear IDs >= gx * gy * gz return early.
+ */
+bool gm_mesa_lower_folded_indirect_grid(nir_shader *nir,
+                                        const struct ac_shader_args *args,
+                                        struct ac_arg stage_table_va_arg);
 
 /*
  * Inspect a compute NIR shader and populate the GFX12 16-SGPR compute argument ABI

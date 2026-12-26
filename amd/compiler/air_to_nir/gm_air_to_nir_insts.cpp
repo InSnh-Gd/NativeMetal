@@ -521,10 +521,10 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     case 3:  res.ssa = nir_fge(&b_, a, c); break;
                     case 4:  res.ssa = nir_flt(&b_, a, c); break;
                     case 5:  res.ssa = nir_fge(&b_, c, a); break;
-                    case 6:  res.ssa = nir_iand(&b_, nir_fneu(&b_, a, c), nir_iand(&b_, nir_feq(&b_, a, a), nir_feq(&b_, c, c))); break;
+                    case 6:  res.ssa = nir_fneu(&b_, a, c); break;
                     case 7:  res.ssa = nir_iand(&b_, nir_feq(&b_, a, a), nir_feq(&b_, c, c)); break;
-                    case 8:  res.ssa = nir_ior(&b_, nir_fneu(&b_, a, a), nir_fneu(&b_, c, c)); break;
-                    case 9:  res.ssa = nir_ior(&b_, nir_feq(&b_, a, c), nir_ior(&b_, nir_fneu(&b_, a, a), nir_fneu(&b_, c, c))); break;
+                    case 8:  res.ssa = nir_funord(&b_, a, c); break;
+                    case 9:  res.ssa = nir_ior(&b_, nir_feq(&b_, a, c), nir_funord(&b_, a, c)); break;
                     case 10: res.ssa = nir_inot(&b_, nir_fge(&b_, c, a)); break;
                     case 11: res.ssa = nir_inot(&b_, nir_flt(&b_, a, c)); break;
                     case 12: res.ssa = nir_inot(&b_, nir_fge(&b_, a, c)); break;
@@ -1041,8 +1041,10 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
             }
             case InstKind::Fence: {
                 if (!legacy_v34_mode()) {
-                    // LLVM ordering <= 2 (NotAtomic/Unordered/Monotonic) or singlethread scope (0) -> no-op
-                    if (inst.opcode <= 2u || inst.flags == 0u) return true;
+                    // LLVM ordering <= 2 (NotAtomic/Unordered/Monotonic) is a no-op.
+                    // Unknown/named sync-scope table IDs are conservatively treated as system/device.
+                    if (inst.opcode <= 2u) return true;
+                    if (inst.flags == 0u) return true; // singlethread scope
                 }
                 struct _nir_barrier_indices idx{};
                 idx.execution_scope = SCOPE_NONE;
@@ -1051,11 +1053,18 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     idx.memory_semantics = NIR_MEMORY_ACQUIRE;
                 } else if (!legacy_v34_mode() && inst.opcode == 4u) {
                     idx.memory_semantics = NIR_MEMORY_RELEASE;
+                } else if (!legacy_v34_mode() && inst.opcode == 6u) {
+                    // SeqCst cannot be weakened to a single acquire-release barrier: emit both
+                    // visibility directions while preserving full device/workgroup reach.
+                    idx.memory_semantics = static_cast<nir_memory_semantics>(
+                        NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE |
+                        NIR_MEMORY_MAKE_AVAILABLE | NIR_MEMORY_MAKE_VISIBLE);
                 } else {
                     idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
                 }
                 idx.memory_modes = static_cast<nir_variable_mode>(
-                    nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared);
+                    nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared |
+                    nir_var_image | nir_var_mem_task_payload);
                 _nir_build_barrier(&b_, idx);
                 return true;
             }
@@ -1077,8 +1086,35 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 nir_def *val = vv.ssa;
                 if (inst.opcode == 2) val = nir_ineg(&b_, val);
                 else if (inst.opcode == 12) val = nir_fneg(&b_, val);
+                const uint32_t success_order = inst.aux_type_id ? inst.aux_type_id : 2u;
+                const bool want_release =
+                    success_order == 4u || success_order == 5u || success_order == 6u;
+                const bool want_acquire =
+                    success_order == 3u || success_order == 5u || success_order == 6u;
+                const nir_variable_mode atomic_modes = static_cast<nir_variable_mode>(
+                    pv.ptr.kind == PtrKind::ThreadgroupBuffer
+                        ? nir_var_mem_shared
+                        : (nir_var_mem_ssbo | nir_var_mem_global));
+                if (want_release) {
+                    struct _nir_barrier_indices bidx{};
+                    bidx.execution_scope = SCOPE_NONE;
+                    bidx.memory_scope = SCOPE_DEVICE;
+                    bidx.memory_modes = atomic_modes;
+                    bidx.memory_semantics = static_cast<nir_memory_semantics>(
+                        NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE);
+                    _nir_build_barrier(&b_, bidx);
+                }
                 nir_def *old = nullptr;
                 if (!lower_atomic_rmw(pv.ptr, kMap[inst.opcode], val, false, old)) return false;
+                if (want_acquire) {
+                    struct _nir_barrier_indices bidx{};
+                    bidx.execution_scope = SCOPE_NONE;
+                    bidx.memory_scope = SCOPE_DEVICE;
+                    bidx.memory_modes = atomic_modes;
+                    bidx.memory_semantics = static_cast<nir_memory_semantics>(
+                        NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+                    _nir_build_barrier(&b_, bidx);
+                }
                 res.ssa = old;
                 vals[inst.value_id] = std::move(res);
                 return true;
@@ -1088,8 +1124,37 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 AirVal cv = get_val(fn, vals, inst.operands[1]);
                 AirVal nv = get_val(fn, vals, inst.operands[2]);
                 if (!pv.is_ptr || !cv.ssa || !nv.ssa) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "CmpXchg invalid operands");
+                const uint32_t success_order = inst.opcode ? inst.opcode : 2u;
+                const uint32_t failure_order = inst.aux_type_id ? inst.aux_type_id : 2u;
+                const bool want_release =
+                    success_order == 4u || success_order == 5u || success_order == 6u;
+                const bool want_acquire =
+                    success_order == 3u || success_order == 5u || success_order == 6u ||
+                    failure_order == 3u || failure_order == 5u || failure_order == 6u;
+                const nir_variable_mode atomic_modes = static_cast<nir_variable_mode>(
+                    pv.ptr.kind == PtrKind::ThreadgroupBuffer
+                        ? nir_var_mem_shared
+                        : (nir_var_mem_ssbo | nir_var_mem_global));
+                if (want_release) {
+                    struct _nir_barrier_indices bidx{};
+                    bidx.execution_scope = SCOPE_NONE;
+                    bidx.memory_scope = SCOPE_DEVICE;
+                    bidx.memory_modes = atomic_modes;
+                    bidx.memory_semantics = static_cast<nir_memory_semantics>(
+                        NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE);
+                    _nir_build_barrier(&b_, bidx);
+                }
                 nir_def *old = nullptr;
                 if (!lower_atomic_cmpxchg(pv.ptr, cv.ssa, nv.ssa, false, old)) return false;
+                if (want_acquire) {
+                    struct _nir_barrier_indices bidx{};
+                    bidx.execution_scope = SCOPE_NONE;
+                    bidx.memory_scope = SCOPE_DEVICE;
+                    bidx.memory_modes = atomic_modes;
+                    bidx.memory_semantics = static_cast<nir_memory_semantics>(
+                        NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+                    _nir_build_barrier(&b_, bidx);
+                }
                 res.is_agg = true;
                 AirVal f0; f0.type_id = cv.type_id; f0.ssa = old;
                 AirVal f1; f1.type_id = cur_mod_->types[inst.type_id].fields[1]; f1.ssa = nir_ieq(&b_, old, cv.ssa);

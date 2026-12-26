@@ -82,6 +82,11 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
                record_buffer_handle(intr->src[1].ssa);
                break;
             case nir_intrinsic_get_ssbo_size:
+               /* The full stage table must carry buffer lengths at +512 for both
+                * explicit size queries and buffer == nullptr lowering. */
+               out_args->uses_buffer_lengths = true;
+               uses_stage_table = true;
+               break;
             case nir_intrinsic_load_num_workgroups:
                uses_stage_table = true;
                break;
@@ -176,6 +181,111 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
       ac_add_arg(&out_args->ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out_args->ac.local_invocation_id_z);
    }
 
+   return true;
+}
+
+/*
+ * Folded indirect-grid variant: expand the 1D hardware X workgroup ID through
+ * the real (gx, gy, gz) counts stored in the Stage Table at
+ * kGmFoldedIndirectGridNumWorkgroupsOffset. The first kGmGfx12MaxUserSgprs-SGPR
+ * ABI carries the Stage Table VA in s[0:1], so this remains a pure NIR pass.
+ */
+bool
+gm_mesa_lower_folded_indirect_grid(nir_shader *nir,
+                                   const struct ac_shader_args *args,
+                                   struct ac_arg stage_table_va_arg)
+{
+   if (!nir || !args || !stage_table_va_arg.used ||
+       nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   /*
+    * Extract the body before inserting the fold prelude so the raw 1D
+    * workgroup ID and real dimensions dominate the guarded original body.
+    */
+   nir_cf_list body_cf;
+   nir_cf_extract(&body_cf, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *stage_va = nir_pack_64_2x32(
+       &b, ac_nir_load_arg(&b, args, stage_table_va_arg));
+   nir_def *dims_addr = nir_iadd_imm(
+       &b, stage_va, kGmFoldedIndirectGridNumWorkgroupsOffset);
+   const auto dims_access = static_cast<enum gl_access_qualifier>(
+       ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_SMEM_AMD);
+   nir_def *dims = nir_load_global(&b, 3, 32, dims_addr,
+                                   .access = dims_access, .align_mul = 4);
+   nir_def *gx = nir_channel(&b, dims, 0);
+   nir_def *gy = nir_channel(&b, dims, 1);
+   nir_def *gz = nir_channel(&b, dims, 2);
+
+   /* Guard arithmetic against malformed zero dimensions from the prepass. */
+   nir_def *safe_gx = nir_umax(&b, gx, nir_imm_int(&b, 1));
+   nir_def *safe_gy = nir_umax(&b, gy, nir_imm_int(&b, 1));
+   nir_def *linear_wg = nir_load_workgroup_id(&b);
+   nir_instr *linear_wg_instr = nir_def_instr(linear_wg);
+   nir_def *linear_id = nir_channel(&b, linear_wg, 0);
+
+   nir_def *wg_x = nir_umod(&b, linear_id, safe_gx);
+   nir_def *row = nir_udiv(&b, linear_id, safe_gx);
+   nir_def *wg_y = nir_umod(&b, row, safe_gy);
+   nir_def *wg_z = nir_udiv(&b, row, safe_gy);
+   nir_def *reconstructed_wg = nir_vec3(&b, wg_x, wg_y, wg_z);
+
+   /* The prepass only folds a grid whose product fits 32-bit linear X. */
+   nir_def *linear_count = nir_imul(&b, nir_imul(&b, gx, gy), gz);
+   nir_def *in_bounds = nir_ult(&b, linear_id, linear_count);
+
+   nir_if *guard = nir_push_if(&b, in_bounds);
+   nir_cf_reinsert(&body_cf, nir_before_cf_list(&guard->then_list));
+   nir_pop_if(&b, guard);
+
+   /*
+    * Rewrite the original body after it is back in the CFG. Skip the fold
+    * prelude's own workgroup-ID load so it remains the 1D hardware X ID.
+    */
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr == linear_wg_instr || instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_def *replacement = nullptr;
+
+         if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+            replacement = reconstructed_wg;
+         } else if (intr->intrinsic == nir_intrinsic_load_num_workgroups &&
+                    intr->def.bit_size == 32) {
+            replacement = dims;
+         } else if (intr->intrinsic == nir_intrinsic_load_global_invocation_id) {
+            nir_builder rb = nir_builder_at(nir_before_instr(instr));
+            nir_def *local = nir_load_local_invocation_id(&rb);
+            nir_def *wg_size = nir_load_workgroup_size(&rb);
+            nir_def *rep = nir_iadd(
+                &rb, nir_imul(&rb, reconstructed_wg, wg_size), local);
+            if (intr->def.num_components < 3)
+               rep = nir_trim_vector(&rb, rep, intr->def.num_components);
+            replacement = rep;
+         } else {
+            continue;
+         }
+
+         nir_builder rb = nir_builder_at(nir_before_instr(instr));
+         if (intr->def.bit_size == 64)
+            replacement = nir_u2u64(&rb, replacement);
+         else if (intr->def.bit_size == 16)
+            replacement = nir_u2u16(&rb, replacement);
+         if (intr->def.num_components < replacement->num_components)
+            replacement = nir_trim_vector(&rb, replacement, intr->def.num_components);
+         nir_def_rewrite_uses(&intr->def, replacement);
+         nir_instr_remove(instr);
+      }
+   }
+
+   nir_progress(true, impl, nir_metadata_none);
    return true;
 }
 

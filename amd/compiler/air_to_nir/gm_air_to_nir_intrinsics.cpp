@@ -456,6 +456,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             const uint32_t nbytes = static_cast<uint32_t>(len_c->int_val);
             const PointerRef &dst_p = args[0].ptr;
             const PointerRef &src_p = args[1].ptr;
+            const bool is_memmove = starts_with(name, "llvm.memmove.");
 
             // Handle copying opaque resource handles (array<texture2d/sampler/buffer, N>, Texture, Sampler)
             // into LocalAlloca without erroneously attempting scalar i32 loads from PtrKind::Texture!
@@ -527,6 +528,32 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 }
             }
 
+            if (is_memmove) {
+                // llvm.memmove may alias. Buffer every source byte in SSA
+                // before writing any destination byte, so dst > src and partial
+                // overlaps are preserved for typed/SSBO/device pointers alike.
+                static constexpr enum gl_access_qualifier kMoveAccess =
+                    static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+                std::vector<nir_def *> source_bytes;
+                source_bytes.reserve(nbytes);
+                for (uint32_t off = 0; off < nbytes; ++off) {
+                    PointerRef sp = src_p;
+                    sp.byte_offset = add_off(sp.byte_offset, off);
+                    AirVal byte_v;
+                    if (!lower_load(sp, i8_tid, 1, byte_v, 0u, kMoveAccess) || !byte_v.ssa)
+                        return false;
+                    source_bytes.push_back(as_u32(byte_v.ssa));
+                }
+                for (uint32_t off = 0; off < nbytes; ++off) {
+                    PointerRef dp = dst_p;
+                    dp.byte_offset = add_off(dp.byte_offset, off);
+                    AirVal byte_v;
+                    byte_v.type_id = i8_tid;
+                    byte_v.ssa = source_bytes[off];
+                    if (!lower_store(dp, byte_v, 1, kMoveAccess)) return false;
+                }
+                return true;
+            }
             uint32_t off = 0;
             while (off + 4 <= nbytes) {
                 PointerRef dp = args[0].ptr; dp.byte_offset = add_off(dp.byte_offset, off);

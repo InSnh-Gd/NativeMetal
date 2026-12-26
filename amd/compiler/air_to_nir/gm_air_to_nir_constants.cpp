@@ -4,6 +4,11 @@
 #include "gm_air_to_nir_internal.h"
 #include "../gm_air_log.h"
 
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <limits>
+
 namespace gm::air {
 
 #ifdef GM_AIR_HAS_MESA
@@ -28,6 +33,800 @@ void decode_air_sampler_state(uint64_t raw0, uint64_t raw1, GmAirInlineSamplerIn
 
 namespace detail {
 
+namespace {
+
+struct ConstScalarValue {
+    uint64_t bits = 0;
+    std::vector<uint64_t> lanes;
+};
+
+bool const_value_from_constant(const AirModule &mod, const AirFunction *fn,
+                               const AirConstant &c, ConstScalarValue &out,
+                               uint32_t depth = 0);
+
+bool const_scalar_from_id(const AirModule &mod, const AirFunction *fn,
+                          uint32_t vid, uint64_t &out, uint32_t depth) {
+    const AirConstant *c = mod.lookup_constant(fn, vid);
+    if (!c) return false;
+    ConstScalarValue v;
+    if (!const_value_from_constant(mod, fn, *c, v, depth)) return false;
+    if (!v.lanes.empty()) {
+        if (v.lanes.size() != 1u) return false;
+        out = v.lanes[0];
+    } else {
+        out = v.bits;
+    }
+    return true;
+}
+
+bool const_cast_scalar(uint32_t opcode, uint32_t dst_tid, const AirModule &mod,
+                       uint64_t src_bits, uint64_t &out) {
+    if (opcode == 11u || opcode == 12u) {
+        out = src_bits;
+        return true;
+    }
+    uint32_t dst_bits = 0u;
+    if (dst_tid < mod.types.size()) {
+        const AirType &dt = mod.types[dst_tid];
+        if (dt.kind == TypeKind::Integer) dst_bits = dt.bit_width;
+        else if (dt.kind == TypeKind::Half || dt.kind == TypeKind::BFloat16) dst_bits = 16u;
+        else if (dt.kind == TypeKind::Float) dst_bits = 32u;
+        else if (dt.kind == TypeKind::Double) dst_bits = 64u;
+    }
+    auto trunc_int = [&](uint32_t bits) -> uint64_t {
+        if (bits == 0u || bits >= 64u) return src_bits;
+        return src_bits & ((uint64_t{1} << bits) - 1u);
+    };
+    auto sext_int = [&](uint32_t bits) -> uint64_t {
+        if (bits == 0u || bits >= 64u) return src_bits;
+        const uint64_t mask = (uint64_t{1} << bits) - 1u;
+        const uint64_t v = src_bits & mask;
+        if ((v & (uint64_t{1} << (bits - 1u))) != 0u)
+            return v | ~mask;
+        return v;
+    };
+    switch (opcode) {
+        case 0: // Trunc
+            out = trunc_int(dst_bits);
+            return true;
+        case 1: // ZExt
+            out = trunc_int(dst_bits);
+            return true;
+        case 2: // SExt
+            out = sext_int(dst_bits);
+            return true;
+        default:
+            break;
+    }
+    if (dst_tid < mod.types.size()) {
+        const AirType &dt = mod.types[dst_tid];
+        const bool dst_fp = dt.kind == TypeKind::Float || dt.kind == TypeKind::Double ||
+                            dt.kind == TypeKind::Half || dt.kind == TypeKind::BFloat16;
+        if (dst_fp && opcode >= 3u && opcode <= 6u) {
+            if (dst_bits == 32u) {
+                const float f = (opcode == 5u || opcode == 6u)
+                                    ? static_cast<float>(static_cast<int64_t>(src_bits))
+                                    : static_cast<float>(src_bits);
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &f, sizeof(bits));
+                out = bits;
+                return true;
+            }
+            if (dst_bits == 64u) {
+                const double d = (opcode == 5u || opcode == 6u)
+                                     ? static_cast<double>(static_cast<int64_t>(src_bits))
+                                     : static_cast<double>(src_bits);
+                std::memcpy(&out, &d, sizeof(out));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool const_value_from_constant(const AirModule &mod, const AirFunction *fn,
+                               const AirConstant &c, ConstScalarValue &out,
+                               uint32_t depth) {
+    if (depth > 64u || c.type_id >= mod.types.size()) return false;
+    const AirType &t = mod.types[c.type_id];
+    switch (c.kind) {
+        case ValueKind::ConstNull:
+        case ValueKind::ConstUndef:
+        case ValueKind::ConstPoison:
+            out = ConstScalarValue{};
+            return true;
+        case ValueKind::ConstInt:
+        case ValueKind::ConstFloat:
+            out = ConstScalarValue{};
+            out.bits = c.int_val;
+            return true;
+        case ValueKind::ConstAggregate:
+        case ValueKind::ConstDataSeq: {
+            out = ConstScalarValue{};
+            if (t.kind != TypeKind::Vector || c.type_id == 0u) return false;
+            const uint32_t count = static_cast<uint32_t>(t.count);
+            if (c.kind == ValueKind::ConstAggregate) {
+                if (c.elems.size() != count) return false;
+                out.lanes.reserve(count);
+                for (uint32_t eid : c.elems) {
+                    uint64_t lane = 0u;
+                    const AirConstant *ec = mod.lookup_constant(fn, eid);
+                    if (ec && (ec->kind == ValueKind::ConstAggregate ||
+                               ec->kind == ValueKind::ConstDataSeq)) {
+                        ConstScalarValue nested;
+                        if (!const_value_from_constant(mod, fn, *ec, nested, depth + 1u) ||
+                            nested.lanes.size() != 1u) return false;
+                        lane = nested.lanes[0];
+                    } else if (!const_scalar_from_id(mod, fn, eid, lane, depth + 1u)) {
+                        return false;
+                    }
+                    out.lanes.push_back(lane);
+                }
+            } else {
+                if (c.data.size() != count) return false;
+                out.lanes = c.data;
+            }
+            return true;
+        }
+        case ValueKind::ConstExprCast: {
+            if (c.elems.size() != 1u) return false;
+            uint64_t src_bits = 0u;
+            if (!const_scalar_from_id(mod, fn, c.elems[0], src_bits, depth + 1u)) return false;
+            if (t.kind == TypeKind::Vector) {
+                out = ConstScalarValue{};
+                if (t.elem_type >= mod.types.size()) return false;
+                const uint32_t esz = mod.type_size_bytes(t.elem_type);
+                const uint32_t lanes = static_cast<uint32_t>(t.count);
+                if (lanes == 0u || lanes > 64u || esz == 0u || esz > 8u) return false;
+                const uint64_t mask = (esz == 8u) ? ~uint64_t{0}
+                                                  : ((uint64_t{1} << (esz * 8u)) - 1u);
+                out.lanes.reserve(lanes);
+                for (uint32_t i = 0u; i < lanes; ++i) {
+                    uint64_t lane = (src_bits >> (i * esz * 8u)) & mask;
+                    if (c.opcode == 2u) {
+                        const uint32_t bits = esz * 8u;
+                        if ((lane & (uint64_t{1} << (bits - 1u))) != 0u) {
+                            lane |= ~mask;
+                        }
+                    }
+                    out.lanes.push_back(lane);
+                }
+                return true;
+            }
+            return const_cast_scalar(c.opcode, c.type_id, mod, src_bits, out.bits);
+        }
+        case ValueKind::ConstExprBinOp: {
+            const uint32_t subop = c.gep_src_type & 0xFFu;
+            if ((c.gep_src_type & 0x100u) != 0u) return false;
+            if (c.elems.size() < 2u) return false;
+            if (c.gep_src_type >= 32u) return false;
+            uint64_t l = 0u, r = 0u;
+            if (!const_scalar_from_id(mod, fn, c.elems[0], l, depth + 1u) ||
+                !const_scalar_from_id(mod, fn, c.elems[1], r, depth + 1u)) return false;
+            const bool fp = t.kind == TypeKind::Float || t.kind == TypeKind::Double ||
+                            t.kind == TypeKind::Half || t.kind == TypeKind::BFloat16 ||
+                            (t.kind == TypeKind::Vector && t.elem_type < mod.types.size() &&
+                             (mod.types[t.elem_type].kind == TypeKind::Float ||
+                              mod.types[t.elem_type].kind == TypeKind::Double));
+            const uint32_t elem_tid =
+                (t.kind == TypeKind::Vector) ? t.elem_type : c.type_id;
+            const uint32_t width =
+                (elem_tid < mod.types.size() && mod.types[elem_tid].kind == TypeKind::Integer)
+                    ? mod.types[elem_tid].bit_width
+                    : (elem_tid < mod.types.size() &&
+                               (mod.types[elem_tid].kind == TypeKind::Half ||
+                                mod.types[elem_tid].kind == TypeKind::BFloat16)
+                           ? 16u
+                           : (elem_tid < mod.types.size() &&
+                                      mod.types[elem_tid].kind == TypeKind::Float
+                                  ? 32u
+                                  : (elem_tid < mod.types.size() &&
+                                             mod.types[elem_tid].kind == TypeKind::Double
+                                         ? 64u
+                                         : 0u)));
+            if (width == 0u) return false;
+            const uint64_t mask = (width >= 64u) ? ~uint64_t{0}
+                                                 : ((uint64_t{1} << width) - 1u);
+            auto normalize = [&](uint64_t v) -> uint64_t {
+                return (width >= 64u) ? v : (v & mask);
+            };
+            ConstScalarValue result{};
+            switch (subop) {
+                case 0:
+                    if (fp) {
+                        if (width != 32u) return false;
+                        const float a = static_cast<float>(l) + static_cast<float>(r);
+                        uint32_t bits = 0u;
+                        std::memcpy(&bits, &a, sizeof(bits));
+                        result.bits = bits;
+                    } else {
+                        result.bits = normalize(l + r);
+                    }
+                    break;
+                case 1:
+                    if (fp) return false;
+                    result.bits = normalize(l - r);
+                    break;
+                case 2:
+                    if (fp) return false;
+                    result.bits = normalize(l * r);
+                    break;
+                case 3:
+                    if (fp || r == 0u) return false;
+                    result.bits = normalize(l / r);
+                    break;
+                case 4: {
+                    if (fp || r == 0u) return false;
+                    const int64_t sl = static_cast<int64_t>(l);
+                    const int64_t sr = static_cast<int64_t>(r);
+                    if (sl == std::numeric_limits<int64_t>::min() && sr == -1) return false;
+                    result.bits = normalize(static_cast<uint64_t>(sl / sr));
+                    break;
+                }
+                case 5:
+                    if (fp || r == 0u) return false;
+                    result.bits = normalize(l % r);
+                    break;
+                case 6: {
+                    if (fp || r == 0u) return false;
+                    const int64_t sl = static_cast<int64_t>(l);
+                    const int64_t sr = static_cast<int64_t>(r);
+                    if (sl == std::numeric_limits<int64_t>::min() && sr == -1) return false;
+                    result.bits = normalize(static_cast<uint64_t>(sl % sr));
+                    break;
+                }
+                case 7:
+                    if (fp || r >= width) return false;
+                    result.bits = normalize(l << r);
+                    break;
+                case 8:
+                    if (fp || r >= width) return false;
+                    result.bits = normalize(l >> r);
+                    break;
+                case 9:
+                    if (fp || r >= width) return false;
+                    result.bits = normalize(static_cast<uint64_t>(static_cast<int64_t>(l) >> r));
+                    break;
+                case 10:
+                    if (fp) return false;
+                    result.bits = normalize(l & r);
+                    break;
+                case 11:
+                    if (fp) return false;
+                    result.bits = normalize(l | r);
+                    break;
+                case 12:
+                    if (fp) return false;
+                    result.bits = normalize(l ^ r);
+                    break;
+                default: return false;
+            }
+            out = result;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool const_vector_from_constant(const AirModule &mod, const AirFunction *fn,
+                                const AirConstant &c, std::vector<uint64_t> &out,
+                                uint32_t depth = 0) {
+    if (depth > 64u || c.type_id >= mod.types.size()) return false;
+    const AirType &t = mod.types[c.type_id];
+    if (t.kind != TypeKind::Vector || t.elem_type >= mod.types.size()) return false;
+    const uint32_t lanes = static_cast<uint32_t>(t.count);
+    if (lanes == 0u || lanes > NIR_MAX_VEC_COMPONENTS) return false;
+    if (c.kind == ValueKind::ConstAggregate) {
+        if (c.elems.size() != lanes) return false;
+        out.clear();
+        out.reserve(lanes);
+        for (uint32_t eid : c.elems) {
+            const AirConstant *ec = mod.lookup_constant(fn, eid);
+            if (!ec) {
+                uint64_t lane = 0u;
+                if (!const_scalar_from_id(mod, fn, eid, lane, depth + 1u)) return false;
+                out.push_back(lane);
+                continue;
+            }
+            if (t.elem_type < mod.types.size() &&
+                mod.types[t.elem_type].kind == TypeKind::Vector) {
+                std::vector<uint64_t> nested;
+                if (!const_vector_from_constant(mod, fn, *ec, nested, depth + 1u) ||
+                    nested.size() != 1u) return false;
+                out.push_back(nested[0]);
+                continue;
+            }
+            uint64_t lane = 0u;
+            if (ec->kind == ValueKind::ConstFloat && t.elem_type < mod.types.size() &&
+                (mod.types[t.elem_type].kind == TypeKind::Float ||
+                 mod.types[t.elem_type].kind == TypeKind::Half ||
+                 mod.types[t.elem_type].kind == TypeKind::BFloat16)) {
+                out.push_back(ec->int_val);
+                continue;
+            }
+            if (!const_scalar_from_id(mod, fn, eid, lane, depth + 1u)) return false;
+            out.push_back(lane);
+        }
+        return true;
+    }
+    if (c.kind == ValueKind::ConstDataSeq) {
+        if (c.data.size() != lanes) return false;
+        out = c.data;
+        return true;
+    }
+    if (c.kind == ValueKind::ConstInt || c.kind == ValueKind::ConstFloat) {
+        const uint32_t esz = mod.type_size_bytes(t.elem_type);
+        if (esz == 0u || esz > 8u || lanes * esz > 8u) return false;
+        const uint64_t mask = (esz == 8u) ? ~uint64_t{0}
+                                          : ((uint64_t{1} << (esz * 8u)) - 1u);
+        out.clear();
+        for (uint32_t i = 0u; i < lanes; ++i)
+            out.push_back((c.int_val >> (i * esz * 8u)) & mask);
+        return true;
+    }
+    if (c.kind == ValueKind::ConstNull || c.kind == ValueKind::ConstUndef ||
+        c.kind == ValueKind::ConstPoison) {
+        out.assign(lanes, 0u);
+        return true;
+    }
+    if (c.kind == ValueKind::ConstExprCast) {
+        if (c.opcode == 9u) return false;
+        if (c.elems.size() != 1u || c.opcode != 11u) return false;
+        const AirConstant *src = mod.lookup_constant(fn, c.elems[0]);
+        if (!src) return false;
+        uint64_t bits = 0u;
+        if (src->kind == ValueKind::ConstAggregate || src->kind == ValueKind::ConstDataSeq ||
+            (src->kind == ValueKind::ConstExprCast &&
+             src->type_id < mod.types.size() &&
+             mod.types[src->type_id].kind == TypeKind::Vector)) {
+            return false;
+        }
+        if (!const_scalar_from_id(mod, fn, c.elems[0], bits, depth + 1u)) return false;
+        const uint32_t esz = mod.type_size_bytes(t.elem_type);
+        if (esz == 0u || esz > 8u || lanes * esz > 8u) return false;
+        const uint64_t mask = (esz == 8u) ? ~uint64_t{0}
+                                          : ((uint64_t{1} << (esz * 8u)) - 1u);
+        out.clear();
+        for (uint32_t i = 0u; i < lanes; ++i)
+            out.push_back((bits >> (i * esz * 8u)) & mask);
+        return true;
+    }
+    if (c.kind == ValueKind::ConstExprBinOp && (c.gep_src_type & 0x100u) == 0u) {
+        if (c.elems.size() < 2u || c.gep_src_type >= 32u) return false;
+        std::vector<uint64_t> lhs, rhs, res;
+        const AirConstant *lc = mod.lookup_constant(fn, c.elems[0]);
+        const AirConstant *rc = mod.lookup_constant(fn, c.elems[1]);
+        if (!lc || !rc || lc->type_id != rc->type_id ||
+            lc->type_id >= mod.types.size() ||
+            mod.types[lc->type_id].kind != TypeKind::Vector) return false;
+        if (!const_vector_from_constant(mod, fn, *lc, lhs, depth + 1u) ||
+            !const_vector_from_constant(mod, fn, *rc, rhs, depth + 1u) ||
+            lhs.size() != rhs.size()) return false;
+        const uint32_t ebits = mod.type_size_bytes(t.elem_type) * 8u;
+        if (ebits == 0u || ebits > 64u) return false;
+        const uint64_t mask = (ebits == 64u) ? ~uint64_t{0}
+                                             : ((uint64_t{1} << ebits) - 1u);
+        const bool fp = t.elem_type < mod.types.size() &&
+                        (mod.types[t.elem_type].kind == TypeKind::Float ||
+                         mod.types[t.elem_type].kind == TypeKind::Double ||
+                         mod.types[t.elem_type].kind == TypeKind::Half ||
+                         mod.types[t.elem_type].kind == TypeKind::BFloat16);
+        for (size_t i = 0u; i < lhs.size(); ++i) {
+            uint64_t v = 0u;
+            switch (c.opcode) {
+                case 0: v = lhs[i] + rhs[i]; break;
+                case 1: v = lhs[i] - rhs[i]; break;
+                case 2: v = lhs[i] * rhs[i]; break;
+                case 3: if (fp || rhs[i] == 0u) return false; v = lhs[i] / rhs[i]; break;
+                case 4: if (fp || rhs[i] == 0u) return false; v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) / static_cast<int64_t>(rhs[i])); break;
+                case 5: if (fp || rhs[i] == 0u) return false; v = lhs[i] % rhs[i]; break;
+                case 6: if (fp || rhs[i] == 0u) return false; v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) % static_cast<int64_t>(rhs[i])); break;
+                case 7: if (fp || rhs[i] >= ebits) return false; v = lhs[i] << rhs[i]; break;
+                case 8: if (fp || rhs[i] >= ebits) return false; v = lhs[i] >> rhs[i]; break;
+                case 9: if (fp || rhs[i] >= ebits) return false; v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) >> rhs[i]); break;
+                case 10: if (fp) return false; v = lhs[i] & rhs[i]; break;
+                case 11: if (fp) return false; v = lhs[i] | rhs[i]; break;
+                case 12: if (fp) return false; v = lhs[i] ^ rhs[i]; break;
+                default: return false;
+            }
+            res.push_back((ebits == 64u) ? v : (v & mask));
+        }
+        out = std::move(res);
+        return true;
+    }
+    return false;
+}
+
+bool const_shuffle_mask(const AirModule &mod, const AirFunction *fn,
+                        const AirConstant &mask_c, std::vector<uint64_t> &mask,
+                        uint32_t depth = 0) {
+    if (mask_c.kind == ValueKind::ConstAggregate) {
+        mask.clear();
+        for (uint32_t eid : mask_c.elems) {
+            uint64_t lane = 0u;
+            if (!const_scalar_from_id(mod, fn, eid, lane, depth + 1u)) return false;
+            mask.push_back(lane);
+        }
+        return true;
+    }
+    if (mask_c.kind == ValueKind::ConstDataSeq) {
+        mask = mask_c.data;
+        return true;
+    }
+    return false;
+}
+
+bool flatten_const_value(const AirModule &mod, const AirConstant &c,
+                         const ConstScalarValue &v, uint32_t byte_off,
+                         std::vector<uint32_t> &words) {
+    if (v.lanes.empty()) {
+        const uint32_t sz = mod.type_size_bytes(c.type_id);
+        const uint8_t *src = reinterpret_cast<const uint8_t *>(&v.bits);
+        for (uint32_t i = 0u; i < std::min<uint32_t>(sz, 8u); ++i) {
+            const uint32_t bidx = byte_off + i;
+            if (bidx / 4u < words.size())
+                words[bidx / 4u] |= static_cast<uint32_t>(src[i]) << ((bidx % 4u) * 8u);
+        }
+        return true;
+    }
+    if (c.type_id >= mod.types.size() || mod.types[c.type_id].kind != TypeKind::Vector ||
+        mod.types[c.type_id].elem_type >= mod.types.size()) {
+        return false;
+    }
+    const uint32_t esz = mod.type_size_bytes(mod.types[c.type_id].elem_type);
+    for (size_t lane = 0u; lane < v.lanes.size(); ++lane) {
+        const uint64_t bits = v.lanes[lane];
+        const uint8_t *src = reinterpret_cast<const uint8_t *>(&bits);
+        for (uint32_t i = 0u; i < std::min<uint32_t>(esz, 8u); ++i) {
+            const uint32_t bidx = byte_off + static_cast<uint32_t>(lane) * esz + i;
+            if (bidx / 4u < words.size())
+                words[bidx / 4u] |= static_cast<uint32_t>(src[i]) << ((bidx % 4u) * 8u);
+        }
+    }
+    return true;
+}
+
+bool flatten_const_expr(const AirModule &mod, const AirFunction *fn,
+                        const AirConstant &c, uint32_t byte_off,
+                        std::vector<uint32_t> &words, uint32_t depth = 0) {
+    if (depth > 64u) return false;
+    const AirType *t = c.type_id < mod.types.size() ? &mod.types[c.type_id] : nullptr;
+    if (!t) return false;
+    if (c.kind == ValueKind::ConstNull || c.kind == ValueKind::ConstUndef ||
+        c.kind == ValueKind::ConstPoison) {
+        return true;
+    }
+    if (c.kind == ValueKind::ConstInt || c.kind == ValueKind::ConstFloat) {
+        return flatten_const_value(mod, c, ConstScalarValue{c.int_val, {}}, byte_off, words);
+    }
+    if (c.kind == ValueKind::ConstDataSeq) {
+        if (t->kind == TypeKind::Vector) {
+            ConstScalarValue vector_v{};
+            vector_v.lanes = c.data;
+            return flatten_const_value(mod, c, vector_v, byte_off, words);
+        } else if (t->kind == TypeKind::Array) {
+            const uint32_t esz = mod.type_size_bytes(t->elem_type);
+            const AirType &et = mod.types[t->elem_type];
+            if (et.kind == TypeKind::Integer || et.kind == TypeKind::Float ||
+                et.kind == TypeKind::Half || et.kind == TypeKind::BFloat16 ||
+                et.kind == TypeKind::Double) {
+                for (size_t i = 0u; i < c.data.size(); ++i) {
+                    ConstScalarValue lane{};
+                    lane.bits = c.data[i];
+                    const AirConstant lane_c{.kind = ValueKind::ConstInt,
+                                             .type_id = t->elem_type,
+                                             .int_val = c.data[i]};
+                    if (!flatten_const_value(mod, lane_c, lane,
+                                             byte_off + static_cast<uint32_t>(i) * esz, words)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (et.kind == TypeKind::Vector) {
+                ConstScalarValue vector_v{};
+                vector_v.lanes = c.data;
+                const AirConstant array_c{.kind = ValueKind::ConstDataSeq,
+                                          .type_id = t->elem_type,
+                                          .data = c.data};
+                return flatten_const_value(mod, array_c, vector_v, byte_off, words);
+            }
+            return false;
+        }
+        return false;
+    }
+    if (c.kind == ValueKind::ConstAggregate) {
+        if (t->kind == TypeKind::Struct) {
+            for (size_t i = 0u; i < c.elems.size() && i < t->fields.size(); ++i) {
+                const AirConstant *ec = mod.lookup_constant(fn, c.elems[i]);
+                if (!ec ||
+                    !flatten_const_expr(mod, fn, *ec,
+                                        byte_off + mod.struct_field_offset(c.type_id,
+                                                                            static_cast<uint32_t>(i)),
+                                        words, depth + 1u)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const uint32_t esz = mod.type_size_bytes(t->elem_type);
+        for (size_t i = 0u; i < c.elems.size(); ++i) {
+            const AirConstant *ec = mod.lookup_constant(fn, c.elems[i]);
+            if (!ec || !flatten_const_expr(mod, fn, *ec,
+                                           byte_off + static_cast<uint32_t>(i) * esz,
+                                           words, depth + 1u)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (c.kind == ValueKind::ConstExprCast) {
+        ConstScalarValue v;
+        const bool scalar_ok = const_value_from_constant(mod, fn, c, v, depth + 1u);
+        if (scalar_ok) return flatten_const_value(mod, c, v, byte_off, words);
+        if (t->kind == TypeKind::Vector) {
+            std::vector<uint64_t> lanes;
+            if (!const_vector_from_constant(mod, fn, c, lanes, depth + 1u)) return false;
+            ConstScalarValue vector_v{};
+            vector_v.lanes = std::move(lanes);
+            return flatten_const_value(mod, c, vector_v, byte_off, words);
+        }
+        return false;
+    }
+    if (c.kind == ValueKind::ConstExprBinOp) {
+        if ((c.gep_src_type & 0x100u) != 0u) return false;
+        if (t->kind == TypeKind::Vector) {
+            const uint32_t subop = c.gep_src_type & 0xFFu;
+            if (subop == 13u) {
+                if (c.elems.size() != 3u) return false;
+                uint64_t cond = 0u;
+                const AirConstant *cc = mod.lookup_constant(fn, c.elems[0]);
+                if (!cc || !const_scalar_from_id(mod, fn, c.elems[0], cond, depth + 1u)) {
+                    return false;
+                }
+                const uint32_t chosen = cond ? c.elems[1] : c.elems[2];
+                const AirConstant *ec = mod.lookup_constant(fn, chosen);
+                return ec && flatten_const_expr(mod, fn, *ec, byte_off, words, depth + 1u);
+            }
+            if (subop == 14u) {
+                if (c.elems.size() != 2u) return false;
+                uint64_t idx = 0u;
+                if (!const_scalar_from_id(mod, fn, c.elems[1], idx, depth + 1u)) return false;
+                std::vector<uint64_t> lanes;
+                const AirConstant *vc = mod.lookup_constant(fn, c.elems[0]);
+                if (!vc || !const_vector_from_constant(mod, fn, *vc, lanes, depth + 1u) ||
+                    idx >= lanes.size()) return false;
+                ConstScalarValue lane{};
+                lane.bits = lanes[idx];
+                const AirConstant lane_c{.kind = ValueKind::ConstInt,
+                                         .type_id = c.type_id,
+                                         .int_val = lanes[idx]};
+                return flatten_const_value(mod, lane_c, lane, byte_off, words);
+            }
+            if (subop == 15u) {
+                if (c.elems.size() != 3u) return false;
+                uint64_t idx = 0u;
+                if (!const_scalar_from_id(mod, fn, c.elems[2], idx, depth + 1u)) return false;
+                std::vector<uint64_t> lanes, out_lanes;
+                const AirConstant *bc = mod.lookup_constant(fn, c.elems[0]);
+                const AirConstant *ec = mod.lookup_constant(fn, c.elems[1]);
+                if (!bc || !ec || !const_vector_from_constant(mod, fn, *bc, lanes, depth + 1u) ||
+                    idx >= lanes.size()) return false;
+                uint64_t elt = 0u;
+                if (!const_scalar_from_id(mod, fn, c.elems[1], elt, depth + 1u)) return false;
+                out_lanes = lanes;
+                out_lanes[idx] = elt;
+                ConstScalarValue v{};
+                v.lanes = std::move(out_lanes);
+                const AirConstant out_c{.kind = ValueKind::ConstAggregate,
+                                        .type_id = c.type_id};
+                return flatten_const_value(mod, out_c, v, byte_off, words);
+            }
+            if (subop == 16u || subop == 19u) {
+                if (c.elems.size() != 3u) return false;
+                std::vector<uint64_t> v1_lanes, v2_lanes, mask;
+                const AirConstant *v1c = mod.lookup_constant(fn, c.elems[0]);
+                const AirConstant *v2c = mod.lookup_constant(fn, c.elems[1]);
+                const AirConstant *mc = mod.lookup_constant(fn, c.elems[2]);
+                if (!v1c || !v2c || !mc ||
+                    !const_vector_from_constant(mod, fn, *v1c, v1_lanes, depth + 1u) ||
+                    !const_shuffle_mask(mod, fn, *mc, mask, depth + 1u)) {
+                    return false;
+                }
+                if (v2c->kind != ValueKind::ConstNull && v2c->kind != ValueKind::ConstUndef &&
+                    v2c->kind != ValueKind::ConstPoison &&
+                    !const_vector_from_constant(mod, fn, *v2c, v2_lanes, depth + 1u)) {
+                    return false;
+                }
+                if (v2_lanes.empty()) v2_lanes.assign(v1_lanes.size(), 0u);
+                if (mask.empty() || mask.size() != static_cast<size_t>(t->count)) return false;
+                std::vector<uint64_t> out_lanes;
+                out_lanes.reserve(mask.size());
+                for (uint64_t m : mask) {
+                    if (m < v1_lanes.size()) out_lanes.push_back(v1_lanes[m]);
+                    else if (m < v1_lanes.size() + v2_lanes.size())
+                        out_lanes.push_back(v2_lanes[m - v1_lanes.size()]);
+                    else return false;
+                }
+                ConstScalarValue v{};
+                v.lanes = std::move(out_lanes);
+                const AirConstant out_c{.kind = ValueKind::ConstAggregate,
+                                        .type_id = c.type_id};
+                return flatten_const_value(mod, out_c, v, byte_off, words);
+            }
+            const uint32_t subop_cmp = c.gep_src_type & 0xFFu;
+            if (subop_cmp == 17u) {
+                return false;
+            }
+            std::vector<uint64_t> lanes;
+            if (!const_vector_from_constant(mod, fn, c, lanes, depth + 1u)) return false;
+            ConstScalarValue vector_v{};
+            vector_v.lanes = std::move(lanes);
+            return flatten_const_value(mod, c, vector_v, byte_off, words);
+        }
+        const uint32_t subop = c.gep_src_type & 0xFFu;
+        if (subop == 13u) {
+            if (c.elems.size() != 3u) return false;
+            uint64_t cond = 0u;
+            if (!const_scalar_from_id(mod, fn, c.elems[0], cond, depth + 1u)) return false;
+            const AirConstant *ec = mod.lookup_constant(fn, cond ? c.elems[1] : c.elems[2]);
+            return ec && flatten_const_expr(mod, fn, *ec, byte_off, words, depth + 1u);
+        }
+        if (subop == 14u) {
+            if (c.elems.size() != 2u) return false;
+            uint64_t idx = 0u;
+            if (!const_scalar_from_id(mod, fn, c.elems[1], idx, depth + 1u)) return false;
+            const AirConstant *vc = mod.lookup_constant(fn, c.elems[0]);
+            std::vector<uint64_t> lanes;
+            if (!vc || !const_vector_from_constant(mod, fn, *vc, lanes, depth + 1u) ||
+                idx >= lanes.size()) return false;
+            ConstScalarValue lane{};
+            lane.bits = lanes[idx];
+            return flatten_const_value(mod, c, lane, byte_off, words);
+        }
+        if (subop == 15u) {
+            if (c.elems.size() != 3u) return false;
+            uint64_t idx = 0u;
+            if (!const_scalar_from_id(mod, fn, c.elems[2], idx, depth + 1u)) return false;
+            const AirConstant *bc = mod.lookup_constant(fn, c.elems[0]);
+            std::vector<uint64_t> lanes;
+            if (!bc || !const_vector_from_constant(mod, fn, *bc, lanes, depth + 1u) ||
+                idx >= lanes.size()) return false;
+            uint64_t elt = 0u;
+            if (!const_scalar_from_id(mod, fn, c.elems[1], elt, depth + 1u)) return false;
+            lanes[idx] = elt;
+            ConstScalarValue v{};
+            v.lanes = std::move(lanes);
+            const AirConstant out_c{.kind = ValueKind::ConstAggregate,
+                                    .type_id = c.type_id};
+            return flatten_const_value(mod, out_c, v, byte_off, words);
+        }
+        if (subop == 16u || subop == 19u) {
+            if (c.elems.size() != 3u) return false;
+            const AirConstant *v1c = mod.lookup_constant(fn, c.elems[0]);
+            const AirConstant *v2c = mod.lookup_constant(fn, c.elems[1]);
+            const AirConstant *mc = mod.lookup_constant(fn, c.elems[2]);
+            std::vector<uint64_t> v1_lanes, v2_lanes, mask;
+            if (!v1c || !v2c || !mc ||
+                !const_vector_from_constant(mod, fn, *v1c, v1_lanes, depth + 1u) ||
+                !const_shuffle_mask(mod, fn, *mc, mask, depth + 1u)) {
+                return false;
+            }
+            if (v2c->kind != ValueKind::ConstNull && v2c->kind != ValueKind::ConstUndef &&
+                v2c->kind != ValueKind::ConstPoison &&
+                !const_vector_from_constant(mod, fn, *v2c, v2_lanes, depth + 1u)) {
+                return false;
+            }
+            if (v2_lanes.empty()) v2_lanes.assign(v1_lanes.size(), 0u);
+            if (mask.size() != 1u) return false;
+            if (mask[0] < v1_lanes.size()) {
+                v1_lanes[0] = v1_lanes[mask[0]];
+            } else if (mask[0] < v1_lanes.size() + v2_lanes.size()) {
+                v1_lanes[0] = v2_lanes[mask[0] - v1_lanes.size()];
+            }
+            ConstScalarValue v{};
+            v.bits = v1_lanes[0];
+            return flatten_const_value(mod, c, v, byte_off, words);
+        }
+        if (subop == 17u) {
+            if (c.elems.size() != 2u) return false;
+            ConstScalarValue lv, rv;
+            const AirConstant *lc = mod.lookup_constant(fn, c.elems[0]);
+            const AirConstant *rc = mod.lookup_constant(fn, c.elems[1]);
+            if (!lc || !rc ||
+                !const_value_from_constant(mod, fn, *lc, lv, depth + 1u) ||
+                !const_value_from_constant(mod, fn, *rc, rv, depth + 1u) ||
+                !lv.lanes.empty() || !rv.lanes.empty()) {
+                return false;
+            }
+            uint64_t result = 0u;
+            if (c.opcode >= 1u && c.opcode <= 15u) {
+                const AirType &et = mod.types[lc->type_id];
+                const uint32_t width = et.kind == TypeKind::Double ? 64u
+                                      : et.kind == TypeKind::Float ? 32u
+                                      : (et.kind == TypeKind::Half || et.kind == TypeKind::BFloat16)
+                                            ? 16u
+                                            : 0u;
+                if (width == 0u) return false;
+                auto float_value = [&](uint64_t bits) -> double {
+                    if (width == 64u) {
+                        double d = 0.0;
+                        std::memcpy(&d, &bits, sizeof(d));
+                        return d;
+                    }
+                    if (width == 32u) {
+                        float f = 0.0f;
+                        const uint32_t b32 = static_cast<uint32_t>(bits);
+                        std::memcpy(&f, &b32, sizeof(f));
+                        return f;
+                    }
+                    return detail::fp16_bits_to_float32(static_cast<uint16_t>(bits));
+                };
+                const double a = float_value(lv.bits);
+                const double b = float_value(rv.bits);
+                const bool unordered = std::isnan(a) || std::isnan(b);
+                bool pred = false;
+                switch (c.opcode) {
+                    case 0: pred = false; break;
+                    case 1: pred = a == b; break;
+                    case 2: pred = a > b; break;
+                    case 3: pred = a >= b; break;
+                    case 4: pred = a < b; break;
+                    case 5: pred = a <= b; break;
+                    case 6: pred = !unordered && a != b; break;
+                    case 7: pred = !unordered && a == b; break;
+                    case 8: pred = unordered; break;
+                    case 9: pred = unordered || a != b; break;
+                    case 10: pred = unordered || a >= b; break;
+                    case 11: pred = unordered || a < b; break;
+                    case 12: pred = unordered || a <= b; break;
+                    case 13: pred = unordered || a > b; break;
+                    case 14: pred = a != b; break;
+                    case 15: pred = true; break;
+                    default: return false;
+                }
+                result = pred ? 1u : 0u;
+            } else {
+                switch (c.opcode) {
+                    case 32: result = lv.bits == rv.bits; break;
+                    case 33: result = lv.bits != rv.bits; break;
+                    case 34: result = lv.bits > rv.bits; break;
+                    case 35: result = lv.bits >= rv.bits; break;
+                    case 36: result = lv.bits < rv.bits; break;
+                    case 37: result = lv.bits <= rv.bits; break;
+                    case 38: result = static_cast<int64_t>(lv.bits) > static_cast<int64_t>(rv.bits); break;
+                    case 39: result = static_cast<int64_t>(lv.bits) >= static_cast<int64_t>(rv.bits); break;
+                    case 40: result = static_cast<int64_t>(lv.bits) < static_cast<int64_t>(rv.bits); break;
+                    case 41: result = static_cast<int64_t>(lv.bits) <= static_cast<int64_t>(rv.bits); break;
+                    default: return false;
+                }
+            }
+            ConstScalarValue cmp{};
+            cmp.bits = result;
+            return flatten_const_value(mod, c, cmp, byte_off, words);
+        }
+        if (subop == 25u) {
+            if (c.elems.size() != 1u || c.opcode != 0u) return false;
+            ConstScalarValue v;
+            const AirConstant *sc = mod.lookup_constant(fn, c.elems[0]);
+            if (!sc || !const_value_from_constant(mod, fn, *sc, v, depth + 1u) ||
+                !v.lanes.empty()) return false;
+            v.bits ^= (mod.type_size_bytes(c.type_id) == 8u)
+                          ? (uint64_t{1} << 63)
+                          : (mod.type_size_bytes(c.type_id) == 4u
+                                 ? (uint64_t{1} << 31)
+                                 : (uint64_t{1} << 15));
+            return flatten_const_value(mod, c, v, byte_off, words);
+        }
+        ConstScalarValue v;
+        if (!const_value_from_constant(mod, fn, c, v, depth + 1u)) return false;
+        return flatten_const_value(mod, c, v, byte_off, words);
+    }
+    return false;
+}
+
+} // namespace
 AirVal AirToNirLowerer::make_zero_val(uint32_t tid) {
         AirVal av;
         av.type_id = tid;
@@ -218,8 +1017,12 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                 nir_def *lanes[16];
                 for (size_t i = 0; i < t.count; ++i) {
                     AirVal ev = get_val(fn, empty_map_, i < c.elems.size() ? c.elems[i] : 0);
-                    lanes[i] = ev.ssa ? nir_channel(&b_, ev.ssa, 0)
-                                      : nir_imm_zero(&b_, 1, nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]));
+                    if (!ev.ssa) {
+                        fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
+                             "constant aggregate element did not materialize");
+                        return AirVal{};
+                    }
+                    lanes[i] = nir_channel(&b_, ev.ssa, 0);
                 }
                 av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
                 return av;
@@ -230,6 +1033,83 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
             }
             return av;
         }
+        auto eval_entry = [&](uint32_t vid) -> AirVal {
+            const AirConstant *ec = cur_mod_->lookup_constant(&fn, vid);
+            if (ec) return materialize_constant(fn, *ec);
+            return get_val(fn, empty_map_, vid);
+        };
+        auto eval_int = [&](uint32_t vid, uint64_t &out_v) -> bool {
+            const AirConstant *vc = cur_mod_->lookup_constant(&fn, vid);
+            if (!vc) return false;
+            switch (vc->kind) {
+                case ValueKind::ConstNull: out_v = 0u; return true;
+                case ValueKind::ConstInt: out_v = vc->int_val; return true;
+                default: break;
+            }
+            if (vc->kind == ValueKind::ConstExprCast || vc->kind == ValueKind::ConstExprBinOp ||
+                vc->kind == ValueKind::ConstExprGep) {
+                AirVal v = eval_entry(vid);
+                return v.ssa && eval_const_u64(v.ssa, out_v);
+            }
+            return false;
+        };
+        auto const_fail = [&](const std::string &msg) -> AirVal {
+            fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, msg);
+            return AirVal{};
+        };
+        auto eval_int_elem = [&](const AirConstant *vc, uint64_t &out_v) -> bool {
+            if (!vc) return false;
+            if (vc->kind == ValueKind::ConstNull) {
+                out_v = 0u;
+                return true;
+            }
+            if (vc->kind == ValueKind::ConstInt) {
+                out_v = vc->int_val;
+                return true;
+            }
+            return false;
+        };
+        auto lookup_vector_mask = [&](const AirConstant *mc,
+                                      std::vector<uint64_t> &out) -> bool {
+            if (!mc || mc->kind == ValueKind::ConstNull) {
+                out.clear();
+                return true;
+            }
+            if (mc->kind == ValueKind::ConstAggregate) {
+                out.clear();
+                out.reserve(mc->elems.size());
+                for (uint32_t eid : mc->elems) {
+                    uint64_t lane = 0u;
+                    if (!eval_int_elem(cur_mod_->lookup_constant(&fn, eid), lane)) return false;
+                    out.push_back(lane);
+                }
+                return true;
+            }
+            if (mc->kind != ValueKind::ConstDataSeq) return false;
+            out = mc->data;
+            return true;
+        };
+        auto const_fcmp = [&](nir_def *l, nir_def *r, uint32_t pred) -> nir_def * {
+            switch (pred) {
+                case 1: return nir_feq(&b_, l, r);
+                case 2: return nir_flt(&b_, r, l);
+                case 3: return nir_fge(&b_, l, r);
+                case 4: return nir_flt(&b_, l, r);
+                case 5: return nir_fge(&b_, r, l);
+                case 6: return nir_fneu(&b_, l, r);
+                case 7: return nir_iand(&b_, nir_feq(&b_, l, l),
+                                        nir_feq(&b_, r, r));
+                case 8: return nir_funord(&b_, l, r);
+                case 9: return nir_ior(&b_, nir_feq(&b_, l, r), nir_funord(&b_, l, r));
+                case 10: return nir_fgeu(&b_, l, r);
+                case 11: return nir_fltu(&b_, l, r);
+                case 12: return nir_fgeu(&b_, r, l);
+                case 13: return nir_fltu(&b_, r, l);
+                case 14: return nir_fneu(&b_, l, r);
+                case 15: return nir_imm_true(&b_);
+                default: return nullptr;
+            }
+        };
         if (c.kind == ValueKind::ConstExprCast && !c.elems.empty()) {
             // Apple AIR folds GEP off a null constant/device pointer in dead/FC-guarded branches
             // (e.g. VideoToolbox VTMTSComputeFunction) into `inttoptr (i64 offset to ptr addrspace(2))`.
@@ -240,6 +1120,9 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                 return zv;
             }
             AirVal src = get_val(fn, empty_map_, c.elems[0]);
+            if (!src.is_ptr && !src.ssa) {
+                return const_fail("constant cast operand did not materialize");
+            }
             if (src.is_ptr) {
                 src.type_id = c.type_id;
                 if (c.type_id < cur_mod_->types.size() && cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
@@ -249,6 +1132,7 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
             }
             AirVal dst;
             if (lower_cast_val(src, c.type_id, c.opcode, dst)) return dst;
+            // Unsupported constant cast: fail closed below.
         }
         if (c.kind == ValueKind::ConstExprGep && !c.elems.empty()) {
             AirVal base = get_val(fn, empty_map_, c.elems[0]);
@@ -260,6 +1144,195 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                     return out_v;
                 }
             }
+        }
+        if (c.kind == ValueKind::ConstExprBinOp && (c.gep_src_type & 0x100u) != 0u) {
+            const uint32_t subop = c.gep_src_type & 0xFFu;
+            if (subop == 13u) { /* select */
+                if (c.elems.size() != 3u) return const_fail("malformed select constant expression");
+                uint64_t cond = 0u;
+                if (!eval_int(c.elems[0], cond))
+                    return const_fail("select constant expression has non-constant condition");
+                return eval_entry(cond ? c.elems[1] : c.elems[2]);
+            }
+            if (subop == 14u) { /* extractelement */
+                if (c.elems.size() != 2u) {
+                    return const_fail("malformed extractelement constant expression");
+                }
+                uint64_t idx = 0u;
+                if (!eval_int(c.elems[1], idx)) {
+                    return const_fail("extractelement constant expression has non-constant index");
+                }
+                const AirConstant *vec = cur_mod_->lookup_constant(&fn, c.elems[0]);
+                if (vec && (vec->kind == ValueKind::ConstAggregate || vec->kind == ValueKind::ConstDataSeq)) {
+                    const size_t n = vec->kind == ValueKind::ConstAggregate ? vec->elems.size() : vec->data.size();
+                    if (idx < n) {
+                        if (vec->kind == ValueKind::ConstAggregate)
+                            return eval_entry(vec->elems[idx]);
+                        if (c.type_id < cur_mod_->types.size() && is_fp_type(c.type_id)) {
+                            AirVal ev;
+                            ev.type_id = c.type_id;
+                            ev.ssa = make_scalar_const_float(c.type_id, vec->data[idx]);
+                            return ev;
+                        }
+                        AirVal ev;
+                        ev.type_id = c.type_id;
+                        ev.ssa = nir_imm_intN_t(&b_, vec->data[idx],
+                                               nir_bit_size_for_scalar(cur_mod_->types[c.type_id]));
+                        return ev;
+                    }
+                }
+                AirVal vv = eval_entry(c.elems[0]);
+                if (!vv.ssa) return const_fail("extractelement base did not materialize");
+                if (idx >= vv.ssa->num_components) {
+                    return const_fail("extractelement constant index out of range");
+                }
+                av.ssa = nir_channel(&b_, vv.ssa, static_cast<unsigned>(idx));
+                return av;
+            }
+            if (subop == 15u) { /* insertelement */
+                if (c.elems.size() != 3u) {
+                    return const_fail("malformed insertelement constant expression");
+                }
+                uint64_t idx = 0u;
+                if (!eval_int(c.elems[2], idx)) {
+                    return const_fail("insertelement constant expression has non-constant index");
+                }
+                AirVal base = eval_entry(c.elems[0]);
+                AirVal elt = eval_entry(c.elems[1]);
+                if (!base.ssa || !elt.ssa) {
+                    return const_fail("insertelement constant operands did not materialize");
+                }
+                const uint32_t n = base.ssa->num_components;
+                if (idx >= n || n > NIR_MAX_VEC_COMPONENTS) {
+                    return const_fail("insertelement constant index or width out of range");
+                }
+                nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
+                for (uint32_t i = 0; i < n; ++i)
+                    lanes[i] = (i == idx) ? nir_channel(&b_, elt.ssa, 0) : nir_channel(&b_, base.ssa, i);
+                av.ssa = nir_vec(&b_, lanes, n);
+                return av;
+            }
+            if (subop == 16u || subop == 19u) { /* shufflevector */
+                if (c.elems.size() != 3u) {
+                    return const_fail("malformed shufflevector constant expression");
+                }
+                AirVal v1 = eval_entry(c.elems[0]);
+                AirVal v2 = eval_entry(c.elems[1]);
+                const AirConstant *mask_c = cur_mod_->lookup_constant(&fn, c.elems[2]);
+                if (!v1.ssa || !mask_c) {
+                    return const_fail("shufflevector constant operands did not materialize");
+                }
+                const uint32_t n1 = v1.ssa->num_components;
+                const uint32_t n2 = v2.ssa ? v2.ssa->num_components : n1;
+                std::vector<uint64_t> mask;
+                if (mask_c->kind == ValueKind::ConstUndef || mask_c->kind == ValueKind::ConstPoison) {
+                    if (c.type_id >= cur_mod_->types.size() ||
+                        cur_mod_->types[c.type_id].kind != TypeKind::Vector) {
+                        return const_fail("shufflevector undef mask requires a vector result");
+                    }
+                    const size_t count = static_cast<size_t>(cur_mod_->types[c.type_id].count);
+                    if (count == 0u || count > NIR_MAX_VEC_COMPONENTS) {
+                        return const_fail("shufflevector output width out of range");
+                    }
+                    nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
+                    for (size_t i = 0; i < count; ++i)
+                        lanes[i] = nir_undef(&b_, 1, v1.ssa->bit_size);
+                    av.ssa = (count == 1u) ? lanes[0] : nir_vec(&b_, lanes, static_cast<unsigned>(count));
+                    return av;
+                }
+                if (!lookup_vector_mask(mask_c, mask) || mask.empty()) {
+                    return const_fail("shufflevector mask is not constant");
+                }
+                const uint32_t nout = static_cast<uint32_t>(mask.size());
+                if (nout == 0u || nout > NIR_MAX_VEC_COMPONENTS) {
+                    return const_fail("shufflevector output width out of range");
+                }
+                nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
+                for (uint32_t i = 0; i < nout; ++i) {
+                    const uint64_t m = mask[i];
+                    if (m < n1) lanes[i] = nir_channel(&b_, v1.ssa, static_cast<unsigned>(m));
+                    else if (v2.ssa && m < n1 + n2)
+                        lanes[i] = nir_channel(&b_, v2.ssa, static_cast<unsigned>(m - n1));
+                    else if (m < n1 + n2)
+                        lanes[i] = nir_imm_zero(&b_, 1, v1.ssa->bit_size);
+                    else return const_fail("shufflevector mask index out of range");
+                }
+                av.ssa = (nout == 1u) ? lanes[0] : nir_vec(&b_, lanes, nout);
+                return av;
+            }
+            if (subop == 17u) { /* cmp */
+                if (c.elems.size() != 2u) return const_fail("malformed compare constant expression");
+                AirVal l = eval_entry(c.elems[0]);
+                AirVal r = eval_entry(c.elems[1]);
+                if (!l.ssa || !r.ssa) return const_fail("compare constant operands did not materialize");
+                nir_def *res = nullptr;
+                if (is_fp_type(l.type_id)) {
+                    res = const_fcmp(l.ssa, r.ssa, c.opcode);
+                } else {
+                    switch (c.opcode) {
+                        case 32: res = nir_ieq(&b_, l.ssa, r.ssa); break;
+                        case 33: res = nir_ine(&b_, l.ssa, r.ssa); break;
+                        case 34: res = nir_ult(&b_, r.ssa, l.ssa); break;
+                        case 35: res = nir_uge(&b_, l.ssa, r.ssa); break;
+                        case 36: res = nir_ult(&b_, l.ssa, r.ssa); break;
+                        case 37: res = nir_uge(&b_, r.ssa, l.ssa); break;
+                        case 38: res = nir_ilt(&b_, r.ssa, l.ssa); break;
+                        case 39: res = nir_ige(&b_, l.ssa, r.ssa); break;
+                        case 40: res = nir_ilt(&b_, l.ssa, r.ssa); break;
+                        case 41: res = nir_ige(&b_, r.ssa, l.ssa); break;
+                        default: break;
+                    }
+                }
+                if (!res) return const_fail("unsupported compare constant-expression predicate");
+                av.ssa = res;
+                return av;
+            }
+            if (subop == 25u) { /* unary fneg */
+                if (c.elems.size() != 1u || c.opcode != 0u) {
+                    return const_fail("unsupported unary constant expression");
+                }
+                AirVal src = eval_entry(c.elems[0]);
+                if (!src.ssa) return const_fail("unary constant operand did not materialize");
+                av.ssa = nir_fneg(&b_, src.ssa);
+                return av;
+            }
+            return const_fail("unsupported constant-expression subopcode " + std::to_string(subop));
+        }
+        if (c.kind == ValueKind::ConstExprBinOp && c.elems.size() >= 2u) {
+            if (c.elems.size() != 2u) {
+                return const_fail("malformed binary constant expression");
+            }
+            AirVal l = eval_entry(c.elems[0]);
+            AirVal r = eval_entry(c.elems[1]);
+            if (!l.ssa || !r.ssa) return const_fail("binary constant operands did not materialize");
+            const bool fp = is_fp_type(c.type_id);
+            switch (c.opcode) {
+                case 0: av.ssa = fp ? nir_fadd(&b_, l.ssa, r.ssa) : nir_iadd(&b_, l.ssa, r.ssa); return av;
+                case 1: av.ssa = fp ? nir_fsub(&b_, l.ssa, r.ssa) : nir_isub(&b_, l.ssa, r.ssa); return av;
+                case 2: av.ssa = fp ? nir_fmul(&b_, l.ssa, r.ssa) : nir_imul(&b_, l.ssa, r.ssa); return av;
+                case 3: if (fp) break; av.ssa = nir_udiv(&b_, l.ssa, r.ssa); return av;
+                case 4: av.ssa = fp ? nir_fdiv(&b_, l.ssa, r.ssa) : nir_idiv(&b_, l.ssa, r.ssa); return av;
+                case 5: if (fp) break; av.ssa = nir_umod(&b_, l.ssa, r.ssa); return av;
+                case 6: av.ssa = fp ? nir_frem(&b_, l.ssa, r.ssa) : nir_irem(&b_, l.ssa, r.ssa); return av;
+                case 7: if (fp) break; av.ssa = nir_ishl(&b_, l.ssa, as_u32(r.ssa)); return av;
+                case 8: if (fp) break; av.ssa = nir_ushr(&b_, l.ssa, as_u32(r.ssa)); return av;
+                case 9: if (fp) break; av.ssa = nir_ishr(&b_, l.ssa, as_u32(r.ssa)); return av;
+                case 10: if (fp) break; av.ssa = nir_iand(&b_, l.ssa, r.ssa); return av;
+                case 11: if (fp) break; av.ssa = nir_ior(&b_, l.ssa, r.ssa); return av;
+                case 12: if (fp) break; av.ssa = nir_ixor(&b_, l.ssa, r.ssa); return av;
+                default: break;
+            }
+            return const_fail("unsupported binary constant-expression opcode " + std::to_string(c.opcode));
+        }
+        if (c.kind == ValueKind::ConstExprBinOp) {
+            return const_fail("malformed binary constant expression");
+        }
+        if (c.kind == ValueKind::ConstExprCast ||
+            c.kind == ValueKind::ConstExprGep || c.kind == ValueKind::Invalid) {
+            fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
+                 "unsupported constant expression kind " + std::to_string(static_cast<unsigned>(c.kind)) +
+                     " opcode " + std::to_string(c.opcode));
+            return AirVal{};
         }
         return make_zero_val(c.type_id);
     }
@@ -551,16 +1624,19 @@ PointerRef AirToNirLowerer::materialize_global_ptr(uint32_t val_id, const AirGlo
         std::vector<uint32_t> words(nwords, 0);
         if (gv.init_val_id > 0) {
             const AirConstant *ic = cur_mod_->lookup_constant(nullptr, gv.init_val_id - 1u);
-            if (ic) {
-                flatten_const_to_words(*ic, words, 0);
-                nir_cursor saved = b_.cursor;
-                b_.cursor = nir_before_impl(b_.impl);
-                for (uint32_t wi = 0; wi < nwords; ++wi) {
-                    nir_deref_instr *d = nir_build_deref_array_imm(&b_, nir_build_deref_var(&b_, var), wi);
-                    nir_store_deref(&b_, d, nir_imm_int(&b_, static_cast<int>(words[wi])), 1);
-                }
-                b_.cursor = saved;
+            if (!ic) {
+                fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "global initializer value is missing");
+                return pr;
             }
+            flatten_const_to_words(*ic, words, 0);
+            if (status_ != GM_AIR_OK) return pr;
+            nir_cursor saved = b_.cursor;
+            b_.cursor = nir_before_impl(b_.impl);
+            for (uint32_t wi = 0; wi < nwords; ++wi) {
+                nir_deref_instr *d = nir_build_deref_array_imm(&b_, nir_build_deref_var(&b_, var), wi);
+                nir_store_deref(&b_, d, nir_imm_int(&b_, static_cast<int>(words[wi])), 1);
+            }
+            b_.cursor = saved;
         }
         const_global_shadow_[var] = std::move(words);
         const_global_ptrs_[gkey] = pr;
@@ -571,25 +1647,38 @@ void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<u
         if (c.kind == ValueKind::ConstNull || c.kind == ValueKind::ConstUndef || c.kind == ValueKind::ConstPoison) {
             return;
         }
+        AirToNirLowerer *self = const_cast<AirToNirLowerer *>(this);
+        auto report_failure = [&](const std::string &reason) {
+            self->fail(GM_AIR_ERR_UNSUPPORTED_OPCODE,
+                       "unsupported constant initializer expression: " + reason);
+        };
+        auto clear_range = [&](uint32_t off, uint32_t size) {
+            for (uint32_t i = 0u; i < size; ++i) {
+                const uint32_t bidx = off + i;
+                if (bidx / 4u < words.size())
+                    words[bidx / 4u] &= ~(0xFFu << ((bidx % 4u) * 8u));
+            }
+        };
         auto write_bytes = [&](uint32_t off, const void *src, size_t n) {
-            for (size_t i = 0; i < n; ++i) {
+            clear_range(off, static_cast<uint32_t>(n));
+            const uint8_t *bytes = static_cast<const uint8_t *>(src);
+            for (size_t i = 0u; i < n; ++i) {
                 const uint32_t bidx = off + static_cast<uint32_t>(i);
-                const uint32_t wi = bidx / 4u;
-                const uint32_t sh = (bidx % 4u) * 8u;
-                if (wi < words.size()) {
-                    const uint8_t byte = static_cast<const uint8_t *>(src)[i];
-                    words[wi] = (words[wi] & ~(0xFFu << sh)) | (static_cast<uint32_t>(byte) << sh);
-                }
+                words[bidx / 4u] |= static_cast<uint32_t>(bytes[i])
+                                    << ((bidx % 4u) * 8u);
             }
         };
         const AirType &t = cur_mod_->types[c.type_id];
         if (c.kind == ValueKind::ConstInt || c.kind == ValueKind::ConstFloat) {
             const uint32_t sz = cur_mod_->type_size_bytes(c.type_id);
-            write_bytes(byte_off, &c.int_val, std::min<size_t>(sz, 8));
+            clear_range(byte_off, sz);
+            if (!flatten_const_expr(*cur_mod_, nullptr, c, byte_off, words, 0)) {
+                clear_range(byte_off, sz);
+                report_failure("scalar value could not be flattened");
+            }
         } else if (c.kind == ValueKind::ConstDataSeq) {
-            const uint32_t esz = cur_mod_->type_size_bytes(t.elem_type);
-            for (size_t i = 0; i < c.data.size(); ++i) {
-                write_bytes(byte_off + static_cast<uint32_t>(i) * esz, &c.data[i], std::min<size_t>(esz, 8));
+            if (!flatten_const_expr(*cur_mod_, nullptr, c, byte_off, words, 0)) {
+                report_failure("data sequence could not be flattened");
             }
         } else if (c.kind == ValueKind::ConstAggregate) {
             if (t.kind == TypeKind::Struct) {
@@ -604,15 +1693,36 @@ void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<u
                         continue;
                     }
                     const AirConstant *ec = cur_mod_->lookup_constant(nullptr, c.elems[i]);
-                    if (ec) flatten_const_to_words(*ec, words, at);
+                    if (!ec || !flatten_const_expr(*cur_mod_, nullptr, *ec, at, words, 0)) {
+                        const uint32_t fsz = cur_mod_->type_size_bytes(t.fields[i]);
+                        clear_range(at, fsz);
+                        report_failure("struct member could not be flattened");
+                        return;
+                    }
                 }
             } else {
                 const uint32_t esz = cur_mod_->type_size_bytes(t.elem_type);
                 for (size_t i = 0; i < c.elems.size(); ++i) {
                     const AirConstant *ec = cur_mod_->lookup_constant(nullptr, c.elems[i]);
-                    if (ec) flatten_const_to_words(*ec, words, byte_off + static_cast<uint32_t>(i) * esz);
+                    const uint32_t at = byte_off + static_cast<uint32_t>(i) * esz;
+                    if (!ec || !flatten_const_expr(*cur_mod_, nullptr, *ec, at, words, 0)) {
+                        clear_range(at, esz);
+                        report_failure("aggregate member could not be flattened");
+                        return;
+                    }
                 }
             }
+        } else if (c.kind == ValueKind::ConstExprCast ||
+                   c.kind == ValueKind::ConstExprBinOp) {
+            const uint32_t sz = cur_mod_->type_size_bytes(c.type_id);
+            clear_range(byte_off, sz);
+            if (!flatten_const_expr(*cur_mod_, nullptr, c, byte_off, words, 0)) {
+                clear_range(byte_off, sz);
+                report_failure("constant expression could not be flattened");
+            }
+        } else {
+            report_failure("unsupported constant value kind " +
+                           std::to_string(static_cast<unsigned>(c.kind)));
         }
     }
 

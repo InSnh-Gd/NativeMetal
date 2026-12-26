@@ -85,6 +85,46 @@ instr_may_alias_shared_mem(const nir_instr *instr)
           intr->intrinsic == nir_intrinsic_load_shared2_amd;
 }
 
+bool
+nir_has_get_ssbo_size(const nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_get_ssbo_size)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+void
+gm_mesa_get_compute_sysval_usage(const nir_shader *nir,
+                                 uint32_t *out_tgid_xyz_mask,
+                                 uint32_t *out_tidig_comp_cnt)
+{
+   uint32_t tgid_xyz_mask = 0;
+   uint32_t tidig_mask = 0;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_workgroup_id)
+               tgid_xyz_mask |= nir_def_components_read(&intr->def) & 0x7u;
+            else if (intr->intrinsic == nir_intrinsic_load_local_invocation_id)
+               tidig_mask |= nir_def_components_read(&intr->def) & 0x7u;
+         }
+      }
+   }
+
+   *out_tgid_xyz_mask = tgid_xyz_mask;
+   *out_tidig_comp_cnt = (tidig_mask & 0x4u) ? 2u : (tidig_mask & 0x2u) ? 1u : 0u;
+}
+
 } // namespace
 
 bool
@@ -574,6 +614,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       result.error = "expected MESA_SHADER_COMPUTE shader";
       return result;
    }
+   result.uses_buffer_lengths = nir_has_get_ssbo_size(nir);
 
    /* 1. Validate initial NIR IR (real validation in Debug Mesa builds). */
    nir_validate_shader(nir, "gm_mesa_compile_compute_nir: entry");
@@ -606,6 +647,20 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          result.uses_stage_table = true;
          nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-partial-tg");
       }
+   }
+
+   /* 2c. Folded 1D indirect-grid variant: recover 3D workgroup coordinates from
+    * the linear X workgroup ID and the real dimensions at the standard Stage
+    * Table num_workgroups slot (+416). */
+   if (opts.fold_indirect_grid) {
+      if (!opts.stage_table_va_arg.used ||
+          !gm_mesa_lower_folded_indirect_grid(nir, args, opts.stage_table_va_arg)) {
+         result.error = "folded indirect-grid lowering requires a valid stage table";
+         return result;
+      }
+      result.folded_indirect_grid = true;
+      result.uses_stage_table = true;
+      nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-fold-indirect-grid");
    }
 
    /* 3. Select wave size via Mesa's hoisted ac_nir_choose_subgroup_size(). */
@@ -917,6 +972,9 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
 
    const unsigned wg_size =
        nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
+   gm_mesa_get_compute_sysval_usage(nir, &result.tgid_xyz_mask, &result.tidig_comp_cnt);
+   if (opts.fold_indirect_grid)
+      result.tgid_xyz_mask |= 0x1u;
    const ac_nir_lower_intrinsics_to_args_options args_opts = {
        .gfx_level = rad_info->gfx_level,
        .has_ls_vgpr_init_bug = false,
@@ -959,15 +1017,19 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    const bool allow_opt_offsets =
        gm_mesa_opt_env_enabled("GARNET_OPT_OFFSETS", "GARNET_NO_OPT_OFFSETS");
    auto run_algebraic_opt = [&](nir_shader *s) {
+      NIR_PASS(_, s, nir_opt_fp_math_ctrl);
       bool progress = true;
       for (int iter = 0; progress && iter < 16; ++iter) {
          progress = false;
+         NIR_PASS(progress, s, nir_opt_copy_prop_vars);
          NIR_PASS(_, s, nir_opt_copy_prop);
          NIR_PASS(_, s, nir_opt_dce);
          NIR_PASS(_, s, nir_opt_constant_folding);
          NIR_PASS(_, s, nir_opt_cse);
+         NIR_PASS(progress, s, nir_opt_intrinsics);
          NIR_PASS(progress, s, nir_opt_algebraic);
          NIR_PASS(progress, s, nir_lower_pack);
+         NIR_PASS(progress, s, nir_opt_phi_precision);
       }
       NIR_PASS(_, s, nir_opt_uadd_carry, 32 | 64);
       if (allow_opt_offsets) {
@@ -1158,6 +1220,17 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       return result;
    }
 
+   /*
+    * GFX12 allocates LDS in 1 KiB granules while COMPUTE_PGM_RSRC2 encodes
+    * 512-byte blocks (matching ac_shader_encode_lds_size). Keep raw bytes in
+    * config.lds_size and report the hardware allocation explicitly as well.
+    */
+   const uint32_t lds_granule_bytes = rad_info->gfx_level >= GFX10_3 ? 1024u : 512u;
+   const uint32_t lds_allocation_bytes =
+       (result.config.lds_size + lds_granule_bytes - 1u) & ~(lds_granule_bytes - 1u);
+   result.lds_allocation_bytes = lds_allocation_bytes;
+   result.lds_allocation_blocks = lds_allocation_bytes / 512u;
+
    result.rt = std::move(rt_res);
    result.ok = true;
    return result;
@@ -1223,10 +1296,13 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
    result.uses_tg_size_sgpr = gargs.uses_tg_size_sgpr;
    result.uses_stage_table = gargs.uses_stage_table;
    result.uses_tier2_heap = gargs.uses_tier2_heap;
+   result.uses_buffer_lengths = gargs.uses_buffer_lengths;
    result.reads_memory_pointers = gargs.reads_memory_pointers;
    result.writes_memory_pointers = gargs.writes_memory_pointers;
    result.uses_grid_tiles = uses_grid_tiles;
    result.has_partial_tg_guard = has_partial_tg;
+   if (opts.fold_indirect_grid)
+      result.uses_stage_table = true;
    return result;
 }
 

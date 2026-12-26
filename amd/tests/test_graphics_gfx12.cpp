@@ -404,7 +404,7 @@ test_discard_depth_and_early_z(const struct radeon_info &rad,
        V_02806C_EXPORT_LESS_THAN_Z,
    };
    const uint32_t expected_z_order[3] = {
-       V_02806C_LATE_Z,
+       V_02806C_EARLY_Z_THEN_LATE_Z,
        V_02806C_EARLY_Z_THEN_RE_Z,
        V_02806C_EARLY_Z_THEN_RE_Z,
    };
@@ -450,6 +450,32 @@ test_discard_depth_and_early_z(const struct radeon_info &rad,
       GM_CHECK(G_028654_COL0_EXPORT_FORMAT(pipe.io_link.spi_shader_col_format) == V_028654_SPI_SHADER_32_ABGR,
                "RGB10A2Unorm uses 32_ABGR export");
       GM_CHECK(has_exp_target(pipe.fs.disasm, "mrtz"), "FS must emit exp mrtz");
+   }
+
+   /* A depth(any) export with a memory write must keep late-Z ordering. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &nir_opts, "dz_mem_vs");
+      nir_def *fx = nir_u2f32(&vb, nir_load_vertex_id(&vb));
+      emit_store_out(vb, nir_vec4(&vb, fx, fx, nir_imm_float(&vb, 0.5f), nir_imm_float(&vb, 1.0f)),
+                     0, VARYING_SLOT_POS);
+      vb.shader->num_outputs = 1;
+
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "dz_mem_fs");
+      nir_store_global(&fb, nir_imm_int(&fb, 1), nir_imm_int64(&fb, 0x100000000ull),
+                       .align_mul = 4);
+      emit_store_out(fb, nir_imm_float(&fb, 0.5f), 1, FRAG_RESULT_DEPTH);
+      fb.shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+      fb.shader->num_outputs = 2;
+
+      GmGfxCompileOptions opts;
+      opts.family = rad.family;
+      GmGfxCompiledPipeline pipe = gm_mesa_compile_graphics_gfx12(vb.shader, fb.shader, &rad, opts);
+      ralloc_free(vb.shader);
+      ralloc_free(fb.shader);
+      GM_CHECK(pipe.ok, pipe.error.c_str());
+      GM_CHECK(pipe.io_link.fs_writes_memory, "depth(any) memory-write FS must report memory writes");
+      GM_CHECK(G_02806C_Z_ORDER(pipe.io_link.db_shader_control) == V_02806C_LATE_Z,
+               "depth(any) memory-write FS must keep LATE_Z");
    }
 
    /* Early-Z test */

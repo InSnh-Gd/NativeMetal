@@ -230,6 +230,7 @@ bool BitcodeParser::parse_constants_block(unsigned abbrev_w, size_t end_pos, Air
                         c.kind = ValueKind::ConstExprCast;
                         c.opcode = static_cast<uint32_t>(rec.vals[0]);
                         // rec.vals[1] = src_type_id, rec.vals[2] = src_val_id
+                        c.gep_src_type = static_cast<uint32_t>(rec.vals[1]);
                         c.elems.push_back(static_cast<uint32_t>(rec.vals[2]));
                         push_const(std::move(c));
                         return true;
@@ -241,6 +242,97 @@ bool BitcodeParser::parse_constants_block(unsigned abbrev_w, size_t end_pos, Air
                         c.opcode = static_cast<uint32_t>(rec.vals[0]);
                         c.elems.push_back(static_cast<uint32_t>(rec.vals[1]));
                         c.elems.push_back(static_cast<uint32_t>(rec.vals[2]));
+                        push_const(std::move(c));
+                        return true;
+                    }
+                    case CST_CE_UNOP: {
+                        if (rec.vals.size() < 2) { e = "CST_CE_UNOP malformed"; return false; }
+                        AirConstant c;
+                        c.kind = ValueKind::ConstExprBinOp;
+                        c.gep_src_type = 0x100u | CST_CE_UNOP;
+                        c.opcode = static_cast<uint32_t>(rec.vals[0]);
+                        c.elems.push_back(static_cast<uint32_t>(rec.vals[1]));
+                        push_const(std::move(c));
+                        return true;
+                    }
+                    case CST_CE_SELECT: {
+                        if (rec.vals.size() != 3) { e = "CST_CE_SELECT malformed"; return false; }
+                        AirConstant c;
+                        c.kind = ValueKind::ConstExprBinOp;
+                        c.gep_src_type = 0x100u | CST_CE_SELECT;
+                        c.elems = {static_cast<uint32_t>(rec.vals[0]),
+                                   static_cast<uint32_t>(rec.vals[1]),
+                                   static_cast<uint32_t>(rec.vals[2])};
+                        push_const(std::move(c));
+                        return true;
+                    }
+                    case CST_CE_EXTRACTELT: {
+                        if (rec.vals.size() != 3 && rec.vals.size() != 4) {
+                            e = "CST_CE_EXTRACTELT malformed";
+                            return false;
+                        }
+                        if (rec.vals[0] >= declared_type_count_ ||
+                            mod_.types[rec.vals[0]].kind != TypeKind::Vector ||
+                            (rec.vals.size() == 4 &&
+                             (rec.vals[2] >= declared_type_count_ ||
+                              mod_.types[rec.vals[2]].kind != TypeKind::Integer))) {
+                            e = "CST_CE_EXTRACTELT invalid type";
+                            return false;
+                        }
+                        AirConstant c;
+                        c.kind = ValueKind::ConstExprBinOp;
+                        c.gep_src_type = 0x100u | CST_CE_EXTRACTELT;
+                        // [opty, opval, idxval] or [opty, opval, idxty, idxval].
+                        c.elems.push_back(static_cast<uint32_t>(rec.vals[1]));
+                        c.elems.push_back(static_cast<uint32_t>(rec.vals.back()));
+                        push_const(std::move(c));
+                        return true;
+                    }
+                    case CST_CE_INSERTELT: {
+                        if ((rec.vals.size() != 3 && rec.vals.size() != 4) ||
+                            cur_tid >= mod_.types.size() ||
+                            mod_.types[cur_tid].kind != TypeKind::Vector) {
+                            e = "CST_CE_INSERTELT malformed";
+                            return false;
+                        }
+                        if (rec.vals.size() == 4 &&
+                            (rec.vals[2] >= declared_type_count_ ||
+                             mod_.types[rec.vals[2]].kind != TypeKind::Integer)) {
+                            e = "CST_CE_INSERTELT invalid index type";
+                            return false;
+                        }
+                        AirConstant c;
+                        c.kind = ValueKind::ConstExprBinOp;
+                        c.gep_src_type = 0x100u | CST_CE_INSERTELT;
+                        // [vec, elt, idx] or [vec, elt, idxty, idx].
+                        c.elems.push_back(static_cast<uint32_t>(rec.vals[0]));
+                        c.elems.push_back(static_cast<uint32_t>(rec.vals[1]));
+                        c.elems.push_back(static_cast<uint32_t>(rec.vals.back()));
+                        push_const(std::move(c));
+                        return true;
+                    }
+                    case CST_CE_SHUFFLEVEC: {
+                        if (rec.vals.size() != 3) { e = "CST_CE_SHUFFLEVEC malformed"; return false; }
+                        AirConstant c;
+                        c.kind = ValueKind::ConstExprBinOp;
+                        c.gep_src_type = 0x100u | CST_CE_SHUFFLEVEC;
+                        c.elems = {static_cast<uint32_t>(rec.vals[0]),
+                                   static_cast<uint32_t>(rec.vals[1]),
+                                   static_cast<uint32_t>(rec.vals[2])};
+                        push_const(std::move(c));
+                        return true;
+                    }
+                    case CST_CE_CMP: {
+                        if (rec.vals.size() != 4 || rec.vals[0] >= declared_type_count_) {
+                            e = "CST_CE_CMP malformed";
+                            return false;
+                        }
+                        AirConstant c;
+                        c.kind = ValueKind::ConstExprBinOp;
+                        c.gep_src_type = 0x100u | CST_CE_CMP;
+                        c.opcode = static_cast<uint32_t>(rec.vals[3]);
+                        c.elems = {static_cast<uint32_t>(rec.vals[1]),
+                                   static_cast<uint32_t>(rec.vals[2])};
                         push_const(std::move(c));
                         return true;
                     }
@@ -321,12 +413,10 @@ bool BitcodeParser::parse_constants_block(unsigned abbrev_w, size_t end_pos, Air
                         return true;
                     }
                     default: {
-                        // Preserve value table numbering even for rare const exprs; lowering will flag if used.
-                        AirConstant c;
-                        c.kind = ValueKind::Invalid;
-                        c.opcode = rec.code;
-                        push_const(std::move(c));
-                        return true;
+                        // Unknown/undeclared constant records must fail closed when they
+                        // are parsed, rather than silently materializing as zero later.
+                        e = "unsupported LLVM CONSTANTS_BLOCK record code " + std::to_string(rec.code);
+                        return false;
                     }
                 }
             },
