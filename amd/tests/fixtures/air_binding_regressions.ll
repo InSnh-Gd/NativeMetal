@@ -436,9 +436,36 @@ entry:
   ret void
 }
 
+; Overclaimed align 16 on 20-byte-strided threadgroup float4 must clamp to 4B (no b64/b128).
+define void @shared_align_clamp_kernel(<4 x float> addrspace(3)* %smem, <4 x float> addrspace(1)* %out, i32 %tid) {
+entry:
+  %raw = bitcast <4 x float> addrspace(3)* %smem to i8 addrspace(3)*
+  %off = mul i32 %tid, 20
+  %p8 = getelementptr inbounds i8, i8 addrspace(3)* %raw, i32 %off
+  %p = bitcast i8 addrspace(3)* %p8 to <4 x float> addrspace(3)*
+  %v = load <4 x float>, <4 x float> addrspace(3)* %p, align 16
+  %w = fadd <4 x float> %v, <float 1.0, float 2.0, float 3.0, float 4.0>
+  store <4 x float> %w, <4 x float> addrspace(3)* %p, align 16
+  %po = getelementptr inbounds <4 x float>, <4 x float> addrspace(1)* %out, i32 %tid
+  store <4 x float> %w, <4 x float> addrspace(1)* %po, align 16
+  ret void
+}
+
+; Proven 16B-aligned threadgroup float4 keeps align 16 and emits ds_read_b128/ds_write_b128.
+define void @shared_align_keep_b128_kernel(<4 x float> addrspace(3)* %smem, <4 x float> addrspace(1)* %out, i32 %tid) {
+entry:
+  %p = getelementptr inbounds <4 x float>, <4 x float> addrspace(3)* %smem, i32 %tid
+  %v = load <4 x float>, <4 x float> addrspace(3)* %p, align 16
+  %w = fadd <4 x float> %v, <float 1.0, float 2.0, float 3.0, float 4.0>
+  store <4 x float> %w, <4 x float> addrspace(3)* %p, align 16
+  %po = getelementptr inbounds <4 x float>, <4 x float> addrspace(1)* %out, i32 %tid
+  store <4 x float> %w, <4 x float> addrspace(1)* %po, align 16
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110, !130, !160, !170, !180, !190}
+!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110, !130, !160, !170, !180, !190, !200, !210}
 !air.fragment = !{!20, !30, !80, !120}
 !air.vertex = !{!140, !150}
 
@@ -564,3 +591,13 @@ entry:
 !192 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"in"}
 !193 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
 !194 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!200 = !{ptr @shared_align_clamp_kernel, !2, !201}
+!201 = !{!202, !203, !204}
+!202 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"smem"}
+!203 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!204 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!210 = !{ptr @shared_align_keep_b128_kernel, !2, !211}
+!211 = !{!212, !213, !214}
+!212 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"smem"}
+!213 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!214 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}

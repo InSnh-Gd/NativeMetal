@@ -7,6 +7,75 @@ namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
 namespace detail {
 
+static uint32_t pow2_align_of_u64(uint64_t v, uint32_t max_align) {
+    if (v == 0ull) return max_align;
+    const uint64_t low = v & (0ull - v);
+    return (low >= max_align) ? max_align : static_cast<uint32_t>(std::max<uint64_t>(1ull, low));
+}
+
+static uint32_t prove_def_pow2_align(nir_def *d, uint32_t max_align, int depth) {
+    if (!d || max_align <= 1u) return 1u;
+    nir_instr *ins = nir_def_instr(d);
+    if (!ins) return 1u;
+    if (ins->type == nir_instr_type_load_const) {
+        nir_load_const_instr *lc = nir_instr_as_load_const(ins);
+        return pow2_align_of_u64(nir_const_value_as_uint(lc->value[0], lc->def.bit_size), max_align);
+    }
+    if (depth >= 8) return 1u;
+    if (ins->type == nir_instr_type_alu) {
+        nir_alu_instr *alu = nir_instr_as_alu(ins);
+        switch (alu->op) {
+        case nir_op_u2u32:
+        case nir_op_i2i32:
+        case nir_op_u2u64:
+        case nir_op_i2i64:
+            return prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1);
+        case nir_op_iadd:
+        case nir_op_isub:
+        case nir_op_ior:
+            return std::min(prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1),
+                            prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1));
+        case nir_op_imul: {
+            const uint64_t a = prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1);
+            const uint64_t b = prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1);
+            return static_cast<uint32_t>(std::min<uint64_t>(max_align, a * b));
+        }
+        case nir_op_ishl: {
+            const uint32_t a = prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1);
+            nir_instr *s1 = nir_def_instr(alu->src[1].src.ssa);
+            if (s1 && s1->type == nir_instr_type_load_const) {
+                nir_load_const_instr *lc = nir_instr_as_load_const(s1);
+                const uint64_t k = nir_const_value_as_uint(lc->value[0], lc->def.bit_size);
+                return static_cast<uint32_t>(
+                    std::min<uint64_t>(max_align, uint64_t(a) << std::min<uint64_t>(k, 16ull)));
+            }
+            return a;
+        }
+        case nir_op_iand:
+            return std::max(prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1),
+                            prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1));
+        case nir_op_bcsel:
+            return std::min(prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1),
+                            prove_def_pow2_align(alu->src[2].src.ssa, max_align, depth + 1));
+        default:
+            return 1u;
+        }
+    }
+    return 1u;
+}
+
+/* Clamp AIR threadgroup align metadata above scalar element size unless both the
+ * slot base and byte offset prove that alignment; prevents misaligned ds_read/write_b64/b128. */
+static uint32_t shared_align_mul(const PointerRef &ptr, nir_def *off,
+                                 uint32_t requested, uint32_t elem_bytes) {
+    const uint32_t req = std::max(1u, requested);
+    const uint32_t eb = std::max(1u, elem_bytes);
+    if (req <= eb) return req;
+    const uint32_t base_align = ptr.dyn_shared_base ? 16u : pow2_align_of_u64(ptr.shared_base, 64u);
+    const uint32_t off_align = off ? prove_def_pow2_align(off, 64u, 0) : 64u;
+    return std::min(req, std::max(eb, std::min(base_align, off_align)));
+}
+
 bool AirToNirLowerer::compute_gep(const AirFunction &fn, const std::unordered_map<uint32_t, AirVal> &vals, const PointerRef &base, uint32_t src_elem_tid, const std::vector<uint32_t> &idx_val_ids, uint32_t result_ptr_tid, AirVal &out) {
         PointerRef pr = base;
         nir_def *off = pr.byte_offset ? pr.byte_offset : nir_imm_int(&b_, 0);
@@ -677,7 +746,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                 nir_def *sh_off = threadgroup_offset(ptr, off);
                 struct _nir_load_shared_indices idx{};
                 idx.base = 0;
-                idx.align_mul = std::max(4u, align);
+                idx.align_mul = shared_align_mul(ptr, off, std::max(4u, align), 4u);
                 idx.align_offset = 0;
                 nir_def *pair = _nir_build_load_shared(&b_, 2, 32, sh_off, idx);
                 va64 = nir_pack_64_2x32(&b_, pair);
@@ -1021,7 +1090,7 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             nir_def *sh_off = threadgroup_offset(ptr, off);
             struct _nir_load_shared_indices idx{};
             idx.base = 0;
-            idx.align_mul = eff_align;
+            idx.align_mul = shared_align_mul(ptr, off, eff_align, std::max(1u, load_bs / 8u));
             idx.align_offset = 0;
             nir_def *v = nullptr;
             if (ptr.address_space == 4 && ptr.null_tex_cond) {
@@ -1348,7 +1417,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                 struct _nir_store_shared_indices idx{};
                 idx.base = 0;
                 idx.write_mask = 0x3u;
-                idx.align_mul = std::max(4u, align);
+                idx.align_mul = shared_align_mul(ptr, off, std::max(4u, align), 4u);
                 idx.align_offset = 0;
                 _nir_build_store_shared(&b_, pair, sh_off, idx);
                 return true;
@@ -1530,7 +1599,7 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             struct _nir_store_shared_indices idx{};
             idx.base = 0;
             idx.write_mask = wrmask;
-            idx.align_mul = eff_align;
+            idx.align_mul = shared_align_mul(ptr, off, eff_align, std::max(1u, bs / 8u));
             idx.align_offset = 0;
             _nir_build_store_shared(&b_, sv, sh_off, idx);
             return true;

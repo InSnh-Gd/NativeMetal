@@ -52,12 +52,16 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             }
             const bool t_valid = is_valid_tex_or_smp(*sp.sel_true);
             const bool f_valid = is_valid_tex_or_smp(*sp.sel_false);
-            if (t_valid && !f_valid) {
+            const bool t_null_or_off = (sp.sel_true->kind == PtrKind::PredicatedOff) ||
+                                       (sp.sel_true->kind == PtrKind::Texture && sp.sel_true->is_null_tex);
+            const bool f_null_or_off = (sp.sel_false->kind == PtrKind::PredicatedOff) ||
+                                       (sp.sel_false->kind == PtrKind::Texture && sp.sel_false->is_null_tex);
+            if (t_valid && !f_valid && !(arg_idx == 0 && sp.sel_cond && f_null_or_off)) {
                 std::vector<AirVal> next_args = args;
                 next_args[arg_idx].ptr = *sp.sel_true;
                 return lower_texture_call(name, inst, next_args, out);
             }
-            if (!t_valid && f_valid) {
+            if (!t_valid && f_valid && !(arg_idx == 0 && sp.sel_cond && t_null_or_off)) {
                 std::vector<AirVal> next_args = args;
                 next_args[arg_idx].ptr = *sp.sel_false;
                 return lower_texture_call(name, inst, next_args, out);

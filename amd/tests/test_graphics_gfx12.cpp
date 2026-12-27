@@ -861,7 +861,9 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                  ep.func_name == "quad_fill_and_int_intrinsics_kernel" ||
                  ep.func_name == "block_read_texture_2d_kernel" ||
                  ep.func_name == "imageblock_wrapper_array_oob_kernel" ||
-                 ep.func_name == "non_nir_wide_vec10_kernel") {
+                 ep.func_name == "non_nir_wide_vec10_kernel" ||
+                 ep.func_name == "shared_align_clamp_kernel" ||
+                 ep.func_name == "shared_align_keep_b128_kernel") {
          lopts.local_size_override[0] = 64u;
          lopts.local_size_override[1] = 1u;
          lopts.local_size_override[2] = 1u;
@@ -1179,11 +1181,33 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
          GM_CHECK(ares.ok && !ares.code.empty(),
                   ("non_nir_wide_vec10_kernel ACO failed: " + ares.error).c_str());
+      } else if (ep.func_name == "shared_align_clamp_kernel") {
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("shared_align_clamp_kernel ACO failed: " + ares.error).c_str());
+         GM_CHECK(!contains(ares.disasm, "ds_read_b128") &&
+                      !contains(ares.disasm, "ds_write_b128") &&
+                      !contains(ares.disasm, "ds_store_b128") &&
+                      !contains(ares.disasm, "ds_read_b64") &&
+                      !contains(ares.disasm, "ds_write_b64") &&
+                      !contains(ares.disasm, "ds_store_b64"),
+                  ("20B-strided float4 LDS access must not emit b64/b128:\n" + ares.disasm).c_str());
+      } else if (ep.func_name == "shared_align_keep_b128_kernel") {
+         gm_aco_compute_compile_options aopts;
+         aopts.family = rad.family;
+         GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
+         GM_CHECK(ares.ok && !ares.code.empty(),
+                  ("shared_align_keep_b128_kernel ACO failed: " + ares.error).c_str());
+         GM_CHECK(contains(ares.disasm, "ds_read_b128") &&
+                      (contains(ares.disasm, "ds_store_b128") || contains(ares.disasm, "ds_write_b128")),
+                  ("16B-aligned float4 LDS access must keep b128:\n" + ares.disasm).c_str());
       }
       ralloc_free(out.nir);
       ++seen;
    }
-   GM_CHECK(seen == 19u, "all binding regression entry points");
+   GM_CHECK(seen == 21u, "all binding regression entry points");
    return true;
 }
 
