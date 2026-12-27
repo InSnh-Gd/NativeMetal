@@ -2032,6 +2032,88 @@ test_undef_phi_cycle_opt(const struct radeon_info &rad_info,
 
 } // namespace
 
+static int
+test_shared_barrier_device_rw_promotion(const struct radeon_info &rad_info,
+                                        const nir_shader_compiler_options &nir_opts,
+                                        const char *target_name)
+{
+   auto compile_case = [&](bool same_slot, bool disable_env, gm_aco_compiled_shader &out) -> bool {
+      if (disable_env)
+         setenv("GARNET_BARRIER_SHARED_PROMOTE_DEVICE", "0", 1);
+      else
+         unsetenv("GARNET_BARRIER_SHARED_PROMOTE_DEVICE");
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                     "shared_bar_dev_%s_%d_%d",
+                                                     target_name, same_slot ? 1 : 0, disable_env ? 1 : 0);
+      b.shader->info.workgroup_size[0] = 256u;
+      b.shader->info.workgroup_size[1] = 1u;
+      b.shader->info.workgroup_size[2] = 1u;
+      b.shader->info.shared_size = 0u; /* zero static LDS keeps GFX12 WGP mode enabled */
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off = nir_ishl_imm(&b, gid, 2);
+      struct _nir_vulkan_resource_index_indices ri_idx = {};
+      ri_idx.desc_set = 0u;
+      ri_idx.binding = 0u;
+      nir_def *buf0 = _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), ri_idx);
+      nir_def *buf1 = same_slot ? buf0 : _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 1), ri_idx);
+
+      struct _nir_store_ssbo_indices s_idx = {};
+      s_idx.write_mask = 0x1u;
+      s_idx.align_mul = 4u;
+      _nir_build_store_ssbo(&b, gid, buf0, off, s_idx);
+
+      struct _nir_barrier_indices b_idx = {};
+      b_idx.execution_scope = SCOPE_WORKGROUP;
+      b_idx.memory_scope = SCOPE_WORKGROUP;
+      b_idx.memory_semantics = NIR_MEMORY_ACQ_REL;
+      b_idx.memory_modes = nir_var_mem_shared;
+      _nir_build_barrier(&b, b_idx);
+
+      nir_def *peer = nir_ishl_imm(&b, nir_ixor(&b, gid, nir_imm_int(&b, 128)), 2);
+      struct _nir_load_ssbo_indices l_idx = {};
+      l_idx.align_mul = 4u;
+      nir_def *val = _nir_build_load_ssbo(&b, 1, 32, buf1, peer, l_idx);
+      _nir_build_store_ssbo(&b, val, buf0, off, s_idx);
+
+      gm_aco_compute_compile_options opts = {};
+      opts.family = rad_info.family;
+      opts.record_asm = true;
+      out = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, opts);
+      ralloc_free(b.shader);
+      unsetenv("GARNET_BARRIER_SHARED_PROMOTE_DEVICE");
+      return out.ok;
+   };
+
+   gm_aco_compiled_shader rw_on, rw_off, ro_wo;
+   if (!compile_case(true, false, rw_on) || !compile_case(true, true, rw_off) ||
+       !compile_case(false, false, ro_wo)) {
+      std::fprintf(stderr, "FAIL(%s): shared_barrier_device_rw_promotion compile failed\n", target_name);
+      return 1;
+   }
+   if (rw_on.disasm.find("s_wait_storecnt imm:0") == std::string::npos &&
+       rw_on.disasm.find("global_inv") == std::string::npos) {
+      std::fprintf(stderr, "FAIL(%s): promoted RW barrier missing storecnt/global_inv:\n%s\n",
+                   target_name, rw_on.disasm.c_str());
+      return 1;
+   }
+   if (rw_off.disasm.find("s_wait_storecnt imm:0") != std::string::npos ||
+       rw_off.disasm.find("global_inv") != std::string::npos) {
+      std::fprintf(stderr, "FAIL(%s): kill-switch did not disable promotion:\n%s\n",
+                   target_name, rw_off.disasm.c_str());
+      return 1;
+   }
+   if (ro_wo.disasm.find("s_wait_storecnt imm:0") != std::string::npos ||
+       ro_wo.disasm.find("global_inv") != std::string::npos) {
+      std::fprintf(stderr, "FAIL(%s): distinct RO/WO buffers were over-promoted:\n%s\n",
+                   target_name, ro_wo.disasm.c_str());
+      return 1;
+   }
+   std::printf("PASS(%s): shared_barrier_device_rw_promotion (RW promoted, kill-switch & RO/WO clean)\n",
+               target_name);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2087,6 +2169,8 @@ main(int argc, char **argv)
       if (test_radv_gfx12_perf_pack(rad_info, nir_opts, t.name) != 0)
          return 1;
       if (test_undef_phi_cycle_opt(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_shared_barrier_device_rw_promotion(rad_info, nir_opts, t.name) != 0)
          return 1;
    }
 

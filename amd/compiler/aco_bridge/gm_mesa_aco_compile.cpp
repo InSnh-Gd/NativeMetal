@@ -505,6 +505,133 @@ fold_shared_deref_ushr_indices(nir_shader *nir)
    }
 }
 
+bool
+ssbo_buf_key(nir_def *buf, uint64_t *out_key)
+{
+   uint32_t desc_set = 0u;
+   nir_def *slot = nullptr;
+   if (decode_vulkan_res_index(buf, desc_set, slot)) {
+      if (!slot || !nir_src_is_const(nir_src_for_ssa(slot)))
+         return false;
+      *out_key = (static_cast<uint64_t>(desc_set) << 32) |
+                 static_cast<uint64_t>(nir_src_as_uint(nir_src_for_ssa(slot)));
+      return true;
+   }
+   if (buf && nir_src_is_const(nir_src_for_ssa(buf))) {
+      *out_key = (1ull << 63) | static_cast<uint64_t>(nir_src_as_uint(nir_src_for_ssa(buf)));
+      return true;
+   }
+   return false;
+}
+
+/* Some compute kernels (e.g. device-buffer reductions/sorts written for unified caches)
+ * synchronize cross-wave device buffer writes with threadgroup_barrier(mem_flags::mem_threadgroup).
+ * On GFX12 WGPs, s_barrier alone leaves peer CU GL0 caches stale. Promote workgroup-scope
+ * shared-only barriers to include device memory only when a shader reads and writes the same
+ * SSBO (or aliases global memory) across a workgroup barrier. */
+void
+promote_shared_barriers_for_device_rw(nir_shader *nir)
+{
+   if (!gm_mesa_opt_env_enabled("GARNET_BARRIER_SHARED_PROMOTE_DEVICE",
+                                "GARNET_NO_BARRIER_SHARED_PROMOTE_DEVICE"))
+      return;
+
+   std::vector<nir_intrinsic_instr *> barriers;
+   std::vector<uint64_t> written_slots;
+   std::vector<uint64_t> read_slots;
+   bool unknown_write = false;
+   bool unknown_read = false;
+   bool any_write = false;
+   bool any_read = false;
+
+   auto add_unique = [](std::vector<uint64_t> &v, uint64_t k) {
+      for (uint64_t x : v)
+         if (x == k)
+            return;
+      v.push_back(k);
+   };
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_barrier: {
+               const nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+               if (nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP &&
+                   (modes & nir_var_mem_shared) &&
+                   !(modes & (nir_var_mem_ssbo | nir_var_mem_global))) {
+                  barriers.push_back(intr);
+               }
+               break;
+            }
+            case nir_intrinsic_store_ssbo: {
+               any_write = true;
+               uint64_t k = 0u;
+               if (ssbo_buf_key(intr->src[1].ssa, &k))
+                  add_unique(written_slots, k);
+               else
+                  unknown_write = true;
+               break;
+            }
+            case nir_intrinsic_load_ssbo: {
+               any_read = true;
+               uint64_t k = 0u;
+               if (ssbo_buf_key(intr->src[0].ssa, &k))
+                  add_unique(read_slots, k);
+               else
+                  unknown_read = true;
+               break;
+            }
+            case nir_intrinsic_store_global:
+               any_write = true;
+               unknown_write = true;
+               break;
+            case nir_intrinsic_load_global:
+               any_read = true;
+               unknown_read = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   if (barriers.empty() || !any_write || !any_read)
+      return;
+
+   bool alias = unknown_write || unknown_read;
+   if (!alias) {
+      for (uint64_t wk : written_slots) {
+         for (uint64_t rk : read_slots) {
+            if (wk == rk) {
+               alias = true;
+               break;
+            }
+         }
+         if (alias)
+            break;
+      }
+   }
+   if (!alias)
+      return;
+
+   for (nir_intrinsic_instr *b : barriers) {
+      nir_intrinsic_set_memory_modes(
+          b, static_cast<nir_variable_mode>(nir_intrinsic_memory_modes(b) |
+                                            nir_var_mem_ssbo | nir_var_mem_global));
+      nir_intrinsic_set_memory_semantics(
+          b, static_cast<nir_memory_semantics>(nir_intrinsic_memory_semantics(b) |
+                                               NIR_MEMORY_ACQ_REL));
+      const mesa_scope ms = nir_intrinsic_memory_scope(b);
+      if (ms == SCOPE_NONE || ms == SCOPE_INVOCATION || ms == SCOPE_SUBGROUP)
+         nir_intrinsic_set_memory_scope(b, SCOPE_WORKGROUP);
+   }
+}
+
 } // namespace
 
 /* Whether an instruction accesses a private array of more than 64 bytes at a variable index. */
@@ -1248,6 +1375,7 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
    }
 
    gm_mesa_cleanup_air_nir(nir);
+   promote_shared_barriers_for_device_rw(nir);
 
    gm_gfx12_compute_args gargs;
    if (!gm_mesa_build_gfx12_compute_args(nir, rad_info, opts.enable_inline_buffer_sgprs, &gargs)) {
