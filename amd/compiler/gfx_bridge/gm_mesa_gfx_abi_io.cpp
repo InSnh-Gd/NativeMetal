@@ -578,7 +578,10 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
     * per-primitive parameters after the reserved hardware slot. */
    uint32_t param_count = 0;
    uint64_t param_mask = vs_written & ~(VARYING_BIT_POS | VARYING_BIT_PSIZ |
-                                        VARYING_BIT_LAYER | VARYING_BIT_PRIMITIVE_INDICES |
+                                        VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT |
+                                        VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+                                        VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
+                                        VARYING_BIT_PRIMITIVE_INDICES |
                                         VARYING_BIT_PRIMITIVE_COUNT |
                                         VARYING_BIT_CULL_PRIMITIVE);
 
@@ -601,11 +604,8 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       return true;
    };
 
-   const uint64_t ccdist_mask =
-       param_mask & (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
-                     VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1);
-   const uint64_t per_vertex_mask = param_mask & ~per_prim & ~ccdist_mask;
-   const uint64_t per_prim_mask = param_mask & per_prim & ~ccdist_mask;
+   const uint64_t per_vertex_mask = param_mask & ~per_prim;
+   const uint64_t per_prim_mask = param_mask & per_prim;
 
    for (unsigned slot = 0; slot < 64u; ++slot) {
       if ((per_vertex_mask & (UINT64_C(1) << slot)) == 0)
@@ -618,13 +618,6 @@ gm_mesa_link_graphics_io_gfx12(nir_shader *vs_nir,
       if (!assign_param(VARYING_SLOT_PRIMITIVE_ID, param_count))
          return false;
    }
-   for (unsigned slot = 0; slot < 64u; ++slot) {
-      if ((ccdist_mask & (UINT64_C(1) << slot)) == 0)
-         continue;
-      if (!assign_param(slot, param_count))
-         return false;
-   }
-
    /* Per-primitive attributes follow the per-vertex ones, after the slot the hardware always
     * reserves for a vertex attribute. */
    const uint32_t vertex_params = param_count;

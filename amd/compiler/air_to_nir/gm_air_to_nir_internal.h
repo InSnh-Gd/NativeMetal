@@ -58,6 +58,14 @@ namespace gm::air {
 
 namespace detail {
 
+/* Offline compiler-contract hooks used by the AIR constant-folding tests. */
+bool air_test_fold_constant(const AirModule &mod, const AirConstant &c,
+                            uint64_t &scalar_bits, std::vector<uint64_t> &lanes);
+bool air_test_fold_vector_constant(const AirModule &mod, const AirConstant &c,
+                                   std::vector<uint64_t> &lanes);
+bool air_test_flatten_constant(const AirModule &mod, const AirConstant &c,
+                               std::vector<uint32_t> &words);
+
 /* MSL bfloat conversions are round-to-nearest-even; Mesa's generic Vulkan
  * lowering may legally truncate, so AIR-originated casts use this explicit path. */
 uint16_t air_f32_bits_to_bfloat_rte(uint32_t bits);

@@ -24,6 +24,96 @@
 
 namespace {
 
+static int test_air_constant_contracts() {
+    auto add_constant = [](gm::air::AirModule &mod, gm::air::AirConstant c) -> uint32_t {
+        const uint32_t id = static_cast<uint32_t>(mod.values.size());
+        const uint32_t index = static_cast<uint32_t>(mod.constants.size());
+        mod.values.push_back({c.kind, c.type_id, index});
+        mod.constants.push_back(std::move(c));
+        return id;
+    };
+
+    gm::air::AirModule mod;
+    gm::air::AirType i32;
+    i32.kind = gm::air::TypeKind::Integer;
+    i32.bit_width = 32u;
+    gm::air::AirType f32;
+    f32.kind = gm::air::TypeKind::Float;
+    gm::air::AirType v2f32;
+    v2f32.kind = gm::air::TypeKind::Vector;
+    v2f32.elem_type = 1u;
+    v2f32.count = 2u;
+    gm::air::AirType i1;
+    i1.kind = gm::air::TypeKind::Integer;
+    i1.bit_width = 1u;
+    mod.types = {i32, f32, v2f32, i1};
+
+    const uint32_t two = add_constant(mod, {gm::air::ValueKind::ConstInt, 0u, 2u});
+    const uint32_t three = add_constant(mod, {gm::air::ValueKind::ConstInt, 0u, 3u});
+    gm::air::AirConstant mul;
+    mul.kind = gm::air::ValueKind::ConstExprBinOp;
+    mul.type_id = 0u;
+    mul.opcode = 2u;
+    mul.gep_src_type = 0x20u; /* Must not be mistaken for the ordinary sub-op. */
+    mul.elems = {two, three};
+    uint64_t scalar = 0u;
+    std::vector<uint64_t> lanes;
+    if (!gm::air::detail::air_test_fold_constant(mod, mul, scalar, lanes) || scalar != 6u || !lanes.empty()) {
+        std::fprintf(stderr, "FAIL: AIR ordinary constexpr 2*3 did not fold to 6\n");
+        return 1;
+    }
+    gm::air::AirConstant sub = mul;
+    sub.opcode = 1u;
+    sub.elems = {add_constant(mod, {gm::air::ValueKind::ConstInt, 0u, 4u}),
+                 add_constant(mod, {gm::air::ValueKind::ConstInt, 0u, 1u})};
+    if (!gm::air::detail::air_test_fold_constant(mod, sub, scalar, lanes) || scalar != 3u) {
+        std::fprintf(stderr, "FAIL: AIR ordinary constexpr 4-1 did not fold to 3\n");
+        return 1;
+    }
+
+    const uint32_t one_f = add_constant(mod, {gm::air::ValueKind::ConstFloat, 1u, 0x3F800000u});
+    const uint32_t two_f = add_constant(mod, {gm::air::ValueKind::ConstFloat, 1u, 0x40000000u});
+    gm::air::AirConstant fadd;
+    fadd.kind = gm::air::ValueKind::ConstExprBinOp;
+    fadd.type_id = 1u;
+    fadd.opcode = 0u;
+    fadd.gep_src_type = 0x20u;
+    fadd.elems = {one_f, two_f};
+    if (!gm::air::detail::air_test_fold_constant(mod, fadd, scalar, lanes) ||
+        scalar != 0x40400000u || !lanes.empty()) {
+        std::fprintf(stderr, "FAIL: AIR scalar FP constexpr 1.0+2.0 did not yield 0x40400000\n");
+        return 1;
+    }
+
+    const uint32_t vec_a = add_constant(mod, {gm::air::ValueKind::ConstDataSeq, 2u, 0u, {},
+                                               {0x3F800000u, 0x40000000u}});
+    const uint32_t vec_b = add_constant(mod, {gm::air::ValueKind::ConstDataSeq, 2u, 0u, {},
+                                               {0x40000000u, 0x40400000u}});
+    gm::air::AirConstant vadd = fadd;
+    vadd.type_id = 2u;
+    vadd.elems = {vec_a, vec_b};
+    if (!gm::air::detail::air_test_fold_vector_constant(mod, vadd, lanes) || lanes.size() != 2u ||
+        lanes[0] != 0x40400000u || lanes[1] != 0x40A00000u) {
+        std::fprintf(stderr, "FAIL: AIR vector FP constexpr folding did not preserve IEEE bits\n");
+        return 1;
+    }
+
+    const uint32_t nan = add_constant(mod, {gm::air::ValueKind::ConstFloat, 1u, 0x7FC00000u});
+    gm::air::AirConstant cmp;
+    cmp.kind = gm::air::ValueKind::ConstExprBinOp;
+    cmp.type_id = 3u;
+    cmp.opcode = 6u; /* ordered-not-equal */
+    cmp.gep_src_type = 0x100u | 17u; /* special CST_CE_CMP encoding */
+    cmp.elems = {nan, one_f};
+    std::vector<uint32_t> words(1u, 0u);
+    if (!gm::air::detail::air_test_flatten_constant(mod, cmp, words) || (words[0] & 1u) != 0u) {
+        std::fprintf(stderr, "FAIL: AIR fcmp one NaN,1.0 was not false (word=0x%08x)\n", words[0]);
+        return 1;
+    }
+    std::puts("AIR_CONSTANT_CONTRACTS_PASS");
+    return 0;
+}
+
 int test_bfloat_rte_conversion() {
     struct Case { uint32_t bits; uint16_t want; };
     static constexpr Case cases[] = {
@@ -958,6 +1048,7 @@ static int run_wmma_proof_for_family(enum radeon_family family, const char *fami
 } // namespace
 
 int main(int argc, char **argv) {
+    if (test_air_constant_contracts() != 0) return 1;
     if (test_bfloat_rte_conversion() != 0) return 1;
     std::string bc_path = "fixtures/air_e2e_kernels.bc";
     std::string section1_bc_path;

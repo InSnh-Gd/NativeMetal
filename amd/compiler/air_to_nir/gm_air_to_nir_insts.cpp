@@ -521,7 +521,12 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                     case 3:  res.ssa = nir_fge(&b_, a, c); break;
                     case 4:  res.ssa = nir_flt(&b_, a, c); break;
                     case 5:  res.ssa = nir_fge(&b_, c, a); break;
-                    case 6:  res.ssa = nir_fneu(&b_, a, c); break;
+                    case 6:
+                        /* LLVM FCMP_ONE is ordered-not-equal: NaNs make it false. */
+                        res.ssa = nir_iand(&b_, nir_fneu(&b_, a, c),
+                                           nir_iand(&b_, nir_feq(&b_, a, a),
+                                                    nir_feq(&b_, c, c)));
+                        break;
                     case 7:  res.ssa = nir_iand(&b_, nir_feq(&b_, a, a), nir_feq(&b_, c, c)); break;
                     case 8:  res.ssa = nir_funord(&b_, a, c); break;
                     case 9:  res.ssa = nir_ior(&b_, nir_feq(&b_, a, c), nir_funord(&b_, a, c)); break;

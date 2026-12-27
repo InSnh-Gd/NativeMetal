@@ -323,12 +323,14 @@ test_interp_and_sysvals(const struct radeon_info &rad, const nir_shader_compiler
    emit_store_out(vb, pos, 0, VARYING_SLOT_POS);
    emit_store_out(vb, nir_imm_float(&vb, 4.0f), 1, VARYING_SLOT_PSIZ);
    emit_store_out(vb, clip0, 2, VARYING_SLOT_CLIP_DIST0);
-   emit_store_out(vb, nir_vec4(&vb, fx, fx, fx, nir_imm_float(&vb, 1.0f)), 3, VARYING_SLOT_VAR0);
+   emit_store_out(vb, clip0, 3, VARYING_SLOT_CULL_DIST0);
+   emit_store_out(vb, nir_vec4(&vb, fx, fx, fx, nir_imm_float(&vb, 1.0f)), 4, VARYING_SLOT_VAR0);
    /* Use non-convergent vertex-dependent integer so nir_opt_varyings preserves a
     * dedicated flat-shaded slot (FLAT_SHADE=1) for provoking-vertex semantics. */
    emit_store_out(vb, nir_iadd(&vb, vid, iid), 4, VARYING_SLOT_VAR1, nir_type_uint32);
    vb.shader->info.clip_distance_array_size = 4;
-   vb.shader->num_outputs = 5;
+   vb.shader->info.cull_distance_array_size = 4;
+   vb.shader->num_outputs = 6;
 
    nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &nir_opts, "sysval_fs");
    nir_def *lin = emit_load_fs_interp(fb, 0, VARYING_SLOT_VAR0, 4, INTERP_MODE_NOPERSPECTIVE);
@@ -360,6 +362,12 @@ test_interp_and_sysvals(const struct radeon_info &rad, const nir_shader_compiler
    GM_CHECK(pipe.ok, pipe.error.c_str());
    GM_CHECK(pipe.io_link.vs_writes_point_size, "vs_writes_point_size");
    GM_CHECK(pipe.io_link.clip_dist_mask == 0x0Fu, "clip_dist_mask == 0x0F");
+   GM_CHECK(pipe.io_link.vs_output_param_offset[VARYING_SLOT_VAR0] == 0u,
+            "clip/cull exports do not shift VAR0 parameter offset");
+   GM_CHECK(pipe.io_link.vs_output_param_offset[VARYING_SLOT_VAR1] == 1u,
+            "clip/cull exports do not shift VAR1 parameter offset");
+   GM_CHECK(pipe.io_link.vs_output_param_offset[VARYING_SLOT_CULL_DIST0] == AC_EXP_PARAM_UNDEFINED,
+            "cull distance stays a position export, not a PS VAR parameter");
    GM_CHECK((pipe.io_link.pa_cl_vs_out_cntl & S_028818_USE_VTX_POINT_SIZE(1)) != 0u, "PA_CL point size bit");
    GM_CHECK((pipe.io_link.pa_cl_vs_out_cntl & S_028818_VS_OUT_CCDIST0_VEC_ENA(1)) != 0u, "PA_CL ccdist0 bit");
    GM_CHECK(G_02864C_POS2_EXPORT_FORMAT(pipe.io_link.spi_shader_pos_format) == V_02864C_SPI_SHADER_4COMP,

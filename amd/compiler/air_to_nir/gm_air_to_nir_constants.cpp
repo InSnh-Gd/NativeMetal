@@ -196,10 +196,10 @@ bool const_value_from_constant(const AirModule &mod, const AirFunction *fn,
             return const_cast_scalar(c.opcode, c.type_id, mod, src_bits, out.bits);
         }
         case ValueKind::ConstExprBinOp: {
-            const uint32_t subop = c.gep_src_type & 0xFFu;
             if ((c.gep_src_type & 0x100u) != 0u) return false;
             if (c.elems.size() < 2u) return false;
-            if (c.gep_src_type >= 32u) return false;
+            const uint32_t subop = c.opcode;
+            if (subop >= 32u) return false;
             uint64_t l = 0u, r = 0u;
             if (!const_scalar_from_id(mod, fn, c.elems[0], l, depth + 1u) ||
                 !const_scalar_from_id(mod, fn, c.elems[1], r, depth + 1u)) return false;
@@ -231,32 +231,49 @@ bool const_value_from_constant(const AirModule &mod, const AirFunction *fn,
                 return (width >= 64u) ? v : (v & mask);
             };
             ConstScalarValue result{};
+            auto fold_fp_binop = [&](uint32_t op) -> bool {
+                if (width == 32u) {
+                    float a = 0.0f, b = 0.0f;
+                    const uint32_t abits = static_cast<uint32_t>(l);
+                    const uint32_t bbits = static_cast<uint32_t>(r);
+                    std::memcpy(&a, &abits, sizeof(a));
+                    std::memcpy(&b, &bbits, sizeof(b));
+                    const float value = op == 0u ? a + b : op == 1u ? a - b
+                        : op == 2u ? a * b : op == 4u ? a / b : std::fmod(a, b);
+                    std::memcpy(&result.bits, &value, sizeof(value));
+                    return true;
+                }
+                if (width == 64u) {
+                    double a = 0.0, b = 0.0;
+                    std::memcpy(&a, &l, sizeof(a));
+                    std::memcpy(&b, &r, sizeof(b));
+                    const double value = op == 0u ? a + b : op == 1u ? a - b
+                        : op == 2u ? a * b : op == 4u ? a / b : std::fmod(a, b);
+                    std::memcpy(&result.bits, &value, sizeof(value));
+                    return true;
+                }
+                return false;
+            };
             switch (subop) {
                 case 0:
-                    if (fp) {
-                        if (width != 32u) return false;
-                        const float a = static_cast<float>(l) + static_cast<float>(r);
-                        uint32_t bits = 0u;
-                        std::memcpy(&bits, &a, sizeof(bits));
-                        result.bits = bits;
-                    } else {
-                        result.bits = normalize(l + r);
-                    }
+                    if (fp) { if (!fold_fp_binop(0u)) return false; }
+                    else result.bits = normalize(l + r);
                     break;
                 case 1:
-                    if (fp) return false;
-                    result.bits = normalize(l - r);
+                    if (fp) { if (!fold_fp_binop(1u)) return false; }
+                    else result.bits = normalize(l - r);
                     break;
                 case 2:
-                    if (fp) return false;
-                    result.bits = normalize(l * r);
+                    if (fp) { if (!fold_fp_binop(2u)) return false; }
+                    else result.bits = normalize(l * r);
                     break;
                 case 3:
                     if (fp || r == 0u) return false;
                     result.bits = normalize(l / r);
                     break;
                 case 4: {
-                    if (fp || r == 0u) return false;
+                    if (fp) { if (!fold_fp_binop(4u)) return false; break; }
+                    if (r == 0u) return false;
                     const int64_t sl = static_cast<int64_t>(l);
                     const int64_t sr = static_cast<int64_t>(r);
                     if (sl == std::numeric_limits<int64_t>::min() && sr == -1) return false;
@@ -268,7 +285,8 @@ bool const_value_from_constant(const AirModule &mod, const AirFunction *fn,
                     result.bits = normalize(l % r);
                     break;
                 case 6: {
-                    if (fp || r == 0u) return false;
+                    if (fp) { if (!fold_fp_binop(6u)) return false; break; }
+                    if (r == 0u) return false;
                     const int64_t sl = static_cast<int64_t>(l);
                     const int64_t sr = static_cast<int64_t>(r);
                     if (sl == std::numeric_limits<int64_t>::min() && sr == -1) return false;
@@ -393,7 +411,7 @@ bool const_vector_from_constant(const AirModule &mod, const AirFunction *fn,
         return true;
     }
     if (c.kind == ValueKind::ConstExprBinOp && (c.gep_src_type & 0x100u) == 0u) {
-        if (c.elems.size() < 2u || c.gep_src_type >= 32u) return false;
+        if (c.elems.size() < 2u || c.opcode >= 32u) return false;
         std::vector<uint64_t> lhs, rhs, res;
         const AirConstant *lc = mod.lookup_constant(fn, c.elems[0]);
         const AirConstant *rc = mod.lookup_constant(fn, c.elems[1]);
@@ -415,13 +433,73 @@ bool const_vector_from_constant(const AirModule &mod, const AirFunction *fn,
         for (size_t i = 0u; i < lhs.size(); ++i) {
             uint64_t v = 0u;
             switch (c.opcode) {
-                case 0: v = lhs[i] + rhs[i]; break;
-                case 1: v = lhs[i] - rhs[i]; break;
-                case 2: v = lhs[i] * rhs[i]; break;
-                case 3: if (fp || rhs[i] == 0u) return false; v = lhs[i] / rhs[i]; break;
-                case 4: if (fp || rhs[i] == 0u) return false; v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) / static_cast<int64_t>(rhs[i])); break;
-                case 5: if (fp || rhs[i] == 0u) return false; v = lhs[i] % rhs[i]; break;
-                case 6: if (fp || rhs[i] == 0u) return false; v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) % static_cast<int64_t>(rhs[i])); break;
+                case 0: case 1: case 2: case 6:
+                    if (fp) {
+                        if (ebits == 32u) {
+                            float a = 0.0f, b = 0.0f;
+                            const uint32_t abits = static_cast<uint32_t>(lhs[i]);
+                            const uint32_t bbits = static_cast<uint32_t>(rhs[i]);
+                            std::memcpy(&a, &abits, sizeof(a));
+                            std::memcpy(&b, &bbits, sizeof(b));
+                            const float value = c.opcode == 0u ? a + b
+                                : c.opcode == 1u ? a - b
+                                : c.opcode == 2u ? a * b
+                                : std::fmod(a, b);
+                            std::memcpy(&v, &value, sizeof(value));
+                        } else if (ebits == 64u) {
+                            double a = 0.0, b = 0.0;
+                            std::memcpy(&a, &lhs[i], sizeof(a));
+                            std::memcpy(&b, &rhs[i], sizeof(b));
+                            const double value = c.opcode == 0u ? a + b
+                                : c.opcode == 1u ? a - b
+                                : c.opcode == 2u ? a * b
+                                : std::fmod(a, b);
+                            std::memcpy(&v, &value, sizeof(value));
+                        } else {
+                            return false;
+                        }
+                    } else if (c.opcode == 3u) {
+                        if (rhs[i] == 0u) return false;
+                        v = lhs[i] / rhs[i];
+                    } else if (c.opcode == 6u) {
+                        if (rhs[i] == 0u) return false;
+                        v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) %
+                                                  static_cast<int64_t>(rhs[i]));
+                    } else if (c.opcode == 0u) {
+                        v = lhs[i] + rhs[i];
+                    } else if (c.opcode == 1u) {
+                        v = lhs[i] - rhs[i];
+                    } else {
+                        v = lhs[i] * rhs[i];
+                    }
+                    break;
+                case 3:
+                    if (fp || rhs[i] == 0u) return false;
+                    v = lhs[i] / rhs[i];
+                    break;
+                case 4:
+                    if (fp) {
+                        if (ebits == 32u) {
+                            float a = 0.0f, b = 0.0f;
+                            const uint32_t abits = static_cast<uint32_t>(lhs[i]);
+                            const uint32_t bbits = static_cast<uint32_t>(rhs[i]);
+                            std::memcpy(&a, &abits, sizeof(a));
+                            std::memcpy(&b, &bbits, sizeof(b));
+                            const float value = a / b;
+                            std::memcpy(&v, &value, sizeof(value));
+                        } else if (ebits == 64u) {
+                            double a = 0.0, b = 0.0;
+                            std::memcpy(&a, &lhs[i], sizeof(a));
+                            std::memcpy(&b, &rhs[i], sizeof(b));
+                            const double value = a / b;
+                            std::memcpy(&v, &value, sizeof(value));
+                        } else return false;
+                    } else {
+                        if (rhs[i] == 0u) return false;
+                        v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) /
+                                                  static_cast<int64_t>(rhs[i]));
+                    }
+                    break;
                 case 7: if (fp || rhs[i] >= ebits) return false; v = lhs[i] << rhs[i]; break;
                 case 8: if (fp || rhs[i] >= ebits) return false; v = lhs[i] >> rhs[i]; break;
                 case 9: if (fp || rhs[i] >= ebits) return false; v = static_cast<uint64_t>(static_cast<int64_t>(lhs[i]) >> rhs[i]); break;
@@ -562,6 +640,13 @@ bool flatten_const_expr(const AirModule &mod, const AirFunction *fn,
         return true;
     }
     if (c.kind == ValueKind::ConstExprCast) {
+        /* inttoptr constants are serialized as their raw 64-bit address in
+         * aggregate initializers (not as a NIR pointer value). */
+        if (c.opcode == 10u && c.elems.size() == 1u) {
+            uint64_t bits = 0u;
+            if (!const_scalar_from_id(mod, fn, c.elems[0], bits, depth + 1u)) return false;
+            return flatten_const_value(mod, c, ConstScalarValue{bits, {}}, byte_off, words);
+        }
         ConstScalarValue v;
         const bool scalar_ok = const_value_from_constant(mod, fn, c, v, depth + 1u);
         if (scalar_ok) return flatten_const_value(mod, c, v, byte_off, words);
@@ -575,9 +660,9 @@ bool flatten_const_expr(const AirModule &mod, const AirFunction *fn,
         return false;
     }
     if (c.kind == ValueKind::ConstExprBinOp) {
-        if ((c.gep_src_type & 0x100u) != 0u) return false;
+        const bool special = (c.gep_src_type & 0x100u) != 0u;
         if (t->kind == TypeKind::Vector) {
-            const uint32_t subop = c.gep_src_type & 0xFFu;
+            const uint32_t subop = special ? (c.gep_src_type & 0xFFu) : c.opcode;
             if (subop == 13u) {
                 if (c.elems.size() != 3u) return false;
                 uint64_t cond = 0u;
@@ -655,7 +740,7 @@ bool flatten_const_expr(const AirModule &mod, const AirFunction *fn,
                                         .type_id = c.type_id};
                 return flatten_const_value(mod, out_c, v, byte_off, words);
             }
-            const uint32_t subop_cmp = c.gep_src_type & 0xFFu;
+            const uint32_t subop_cmp = special ? (c.gep_src_type & 0xFFu) : c.opcode;
             if (subop_cmp == 17u) {
                 return false;
             }
@@ -665,7 +750,7 @@ bool flatten_const_expr(const AirModule &mod, const AirFunction *fn,
             vector_v.lanes = std::move(lanes);
             return flatten_const_value(mod, c, vector_v, byte_off, words);
         }
-        const uint32_t subop = c.gep_src_type & 0xFFu;
+        const uint32_t subop = special ? (c.gep_src_type & 0xFFu) : c.opcode;
         if (subop == 13u) {
             if (c.elems.size() != 3u) return false;
             uint64_t cond = 0u;
@@ -827,6 +912,26 @@ bool flatten_const_expr(const AirModule &mod, const AirFunction *fn,
 }
 
 } // namespace
+
+bool air_test_fold_constant(const AirModule &mod, const AirConstant &c,
+                            uint64_t &scalar_bits, std::vector<uint64_t> &lanes) {
+    ConstScalarValue value{};
+    if (!const_value_from_constant(mod, nullptr, c, value)) return false;
+    scalar_bits = value.bits;
+    lanes = std::move(value.lanes);
+    return true;
+}
+
+bool air_test_fold_vector_constant(const AirModule &mod, const AirConstant &c,
+                                   std::vector<uint64_t> &lanes) {
+    return const_vector_from_constant(mod, nullptr, c, lanes);
+}
+
+bool air_test_flatten_constant(const AirModule &mod, const AirConstant &c,
+                               std::vector<uint32_t> &words) {
+    return flatten_const_expr(mod, nullptr, c, 0u, words);
+}
+
 AirVal AirToNirLowerer::make_zero_val(uint32_t tid) {
         AirVal av;
         av.type_id = tid;
@@ -1096,7 +1201,9 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
                 case 3: return nir_fge(&b_, l, r);
                 case 4: return nir_flt(&b_, l, r);
                 case 5: return nir_fge(&b_, r, l);
-                case 6: return nir_fneu(&b_, l, r);
+                case 6: return nir_iand(&b_, nir_fneu(&b_, l, r),
+                                        nir_iand(&b_, nir_feq(&b_, l, l),
+                                                 nir_feq(&b_, r, r)));
                 case 7: return nir_iand(&b_, nir_feq(&b_, l, l),
                                         nir_feq(&b_, r, r));
                 case 8: return nir_funord(&b_, l, r);
