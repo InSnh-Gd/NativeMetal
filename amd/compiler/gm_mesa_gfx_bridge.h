@@ -580,7 +580,7 @@ GmGfxCompiledPipeline gm_mesa_compile_tess_eval_gfx12(nir_shader *tes_nir,
                                                       const GmTessCompileOptions &opts);
 
 struct GmOcclusionResolveOptions {
-   uint32_t rb_count = 0u;    /* 0 -> auto (8 on GFX1200, 16 on GFX1201); valid [1, 32] */
+   uint32_t rb_count = 0u;    /* explicit live max_render_backends in [1, 32] (0 fails closed) */
    bool boolean_mode = false; /* true: write (sum != 0) ? 1ULL : 0ULL; false: exact 64-bit sum */
    bool record_asm = true;
    bool record_ir = false;

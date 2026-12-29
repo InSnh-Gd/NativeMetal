@@ -876,7 +876,8 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
       unsigned texel_fetches = 0, texel_fetches_ms = 0, cube_loads = 0, by_six = 0;
       unsigned coh_loads = 0, coh_stores = 0, coh_atomics = 0;
       unsigned rel_barriers = 0, acq_barriers = 0;
-      unsigned coh_img_stores = 0, coh_sparse_img_loads = 0, int_img_stores = 0, sint_img_stores = 0;
+      unsigned coh_img_stores = 0, coh_sparse_img_loads = 0, int_img_stores = 0;
+      unsigned wo_uint_img_stores = 0, wo_sint_img_stores = 0;
       unsigned txf_1d_offset_lod0 = 0, unpack_f16_ops = 0;
       unsigned fb_signed_int_2d = 0, ms_num_samples_bad = 0;
       unsigned fround_even_ops = 0, ftrunc_ops = 0, f2f32_ops = 0, feq_ops = 0;
@@ -968,13 +969,17 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
                         ++acq_barriers;
                   }
                   if (op == nir_intrinsic_bindless_image_store) {
-                     if ((nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u) ++coh_img_stores;
-                     if (nir_intrinsic_src_type(intr) == nir_type_uint32 &&
-                         (nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u)
-                        ++int_img_stores;
-                     if (nir_intrinsic_src_type(intr) == nir_type_int32 &&
-                         (nir_intrinsic_access(intr) & ACCESS_COHERENT) != 0u)
-                        ++sint_img_stores;
+                     const unsigned acc = nir_intrinsic_access(intr);
+                     const bool is_coh = (acc & ACCESS_COHERENT) != 0u;
+                     const bool is_wo = !is_coh && ((acc & ACCESS_NON_READABLE) != 0u);
+                     if (is_coh) ++coh_img_stores;
+                     if (nir_intrinsic_src_type(intr) == nir_type_uint32) {
+                        if (is_coh) ++int_img_stores;
+                        else if (is_wo) ++wo_uint_img_stores;
+                     }
+                     if (nir_intrinsic_src_type(intr) == nir_type_int32 && is_wo) {
+                        ++wo_sint_img_stores;
+                     }
                   }
                   if (op == nir_intrinsic_bindless_image_sparse_load &&
                       nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
@@ -1166,8 +1171,8 @@ test_binding_air(const struct radeon_info &rad, const nir_shader_compiler_option
          GM_CHECK(ares.ok && !ares.code.empty(),
                   ("block_read_texture_2d_kernel ACO failed: " + ares.error).c_str());
       } else if (ep.func_name == "imageblock_wrapper_array_oob_kernel") {
-         GM_CHECK(coh_img_stores == 2u && sint_img_stores == 1u && int_img_stores == 1u,
-                  "selected 2d_array char/uchar i8 imageblock_slice must emit 1 int32 + 1 uint32 coherent bindless_image_store");
+         GM_CHECK(coh_img_stores == 0u && wo_sint_img_stores == 1u && wo_uint_img_stores == 1u,
+                  "write-only selected 2d_array char/uchar i8 imageblock_slice must emit 1 int32 + 1 uint32 ACCESS_NON_READABLE bindless_image_store");
          gm_aco_compute_compile_options aopts;
          aopts.family = rad.family;
          GmAcoComputeResult ares = gm_mesa_compile_compute_nir_gfx12(out.nir, &rad, aopts);
@@ -1356,23 +1361,25 @@ test_meta_gfx_shaders(enum radeon_family family)
                "color+depth clear FS must export mrt0, mrt1, and mrtz");
    }
 
-   /* P0 Occlusion Query GPU Resolve meta-shader (count & boolean modes, auto/8/16 RB + invalid reject) */
-   for (bool boolean_mode : {false, true}) {
-      GmOcclusionResolveOptions ro;
-      ro.rb_count = 0u; /* auto: 8 on GFX1200, 16 on GFX1201 */
-      ro.boolean_mode = boolean_mode;
-      gm_aco_compiled_shader cs = gm_nir_meta_occlusion_resolve_gfx12(family, ro);
-      GM_CHECK(cs.ok && !cs.code.empty(), cs.error.c_str());
-      GM_CHECK(contains(cs.disasm, "global_load") && contains(cs.disasm, "global_store"),
-               "occlusion resolve must emit global_load and global_store");
-      GM_CHECK(cs.config.scratch_bytes_per_wave == 0u,
-               "occlusion resolve must use zero scratch");
+   /* Occlusion Query GPU Resolve meta-shader (count & boolean modes, explicit 8/12/16 RB + fail-closed 0/>32 reject) */
+   for (uint32_t rb_count : {8u, 12u, 16u}) {
+      for (bool boolean_mode : {false, true}) {
+         GmOcclusionResolveOptions ro;
+         ro.rb_count = rb_count;
+         ro.boolean_mode = boolean_mode;
+         gm_aco_compiled_shader cs = gm_nir_meta_occlusion_resolve_gfx12(family, ro);
+         GM_CHECK(cs.ok && !cs.code.empty(), cs.error.c_str());
+         GM_CHECK(contains(cs.disasm, "global_load") && contains(cs.disasm, "global_store"),
+                  "occlusion resolve must emit global_load and global_store");
+         GM_CHECK(cs.config.scratch_bytes_per_wave == 0u,
+                  "occlusion resolve must use zero scratch");
+      }
    }
-   {
+   for (uint32_t bad_rb : {0u, 33u}) {
       GmOcclusionResolveOptions bad;
-      bad.rb_count = 33u;
+      bad.rb_count = bad_rb;
       gm_aco_compiled_shader cs = gm_nir_meta_occlusion_resolve_gfx12(family, bad);
-      GM_CHECK(!cs.ok, "occlusion resolve must reject rb_count > 32");
+      GM_CHECK(!cs.ok, "occlusion resolve must fail closed on rb_count == 0 or > 32");
    }
 
    /* RT Private instanceDescriptorBuffer GPU transpose meta-shader */

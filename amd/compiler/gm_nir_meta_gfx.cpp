@@ -284,12 +284,11 @@ gm_nir_meta_occlusion_resolve_gfx12(enum radeon_family family,
       err.error = "gm_nir_meta_occlusion_resolve_gfx12: unsupported GFX12 family";
       return err;
    }
-   const uint32_t rb_count =
-       (opts.rb_count == 0u) ? ((family == CHIP_GFX1201) ? 16u : 8u) : opts.rb_count;
-   if (rb_count == 0u || rb_count > 32u) {
-      err.error = "gm_nir_meta_occlusion_resolve_gfx12: rb_count must be in [1, 32]";
+   if (opts.rb_count == 0u || opts.rb_count > 32u) {
+      err.error = "gm_nir_meta_occlusion_resolve_gfx12: explicit rb_count must be in [1, 32]";
       return err;
    }
+   const uint32_t rb_count = opts.rb_count;
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
                                                   "gm_meta_occlusion_resolve");
