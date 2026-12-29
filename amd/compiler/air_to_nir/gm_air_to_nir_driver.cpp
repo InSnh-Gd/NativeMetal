@@ -127,6 +127,7 @@ GmAirNirOutput AirToNirLowerer::run() {
             }
         }
 
+        meta_.max_total_threads_per_threadgroup = entry_.max_total_threads_per_threadgroup;
         // Record function constant metadata & enforce required function constants (strict fail-closed policy).
         for (const auto &fc : cur_mod_->func_constants) {
             GmAirFuncConstInfo info{};

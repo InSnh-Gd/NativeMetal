@@ -205,6 +205,8 @@ struct gm_aco_compute_compile_options {
    bool record_asm = true;
    bool record_ir = false;
    unsigned num_inline_user_sgprs = 0;
+   /* Optional Metal max_total_threads_per_threadgroup occupancy cap (0 => default 1024). */
+   uint32_t max_workgroup_size = 0;
 };
 
 struct gm_aco_compiled_shader {

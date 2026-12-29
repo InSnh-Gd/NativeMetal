@@ -1290,6 +1290,10 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
 
    const unsigned wg_size =
        nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
+   const unsigned wg_size_cap =
+       (opts.max_workgroup_size > 0u && opts.max_workgroup_size <= 1024u)
+           ? opts.max_workgroup_size
+           : 1024u;
    gm_mesa_get_compute_sysval_usage(nir, &result.tgid_xyz_mask, &result.tidig_comp_cnt);
    if (opts.fold_indirect_grid)
       result.tgid_xyz_mask |= 0x1u;
@@ -1298,7 +1302,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
        .has_ls_vgpr_init_bug = false,
        .hw_stage = AC_HW_COMPUTE_SHADER,
        .wave_size = wave_size,
-       .workgroup_size = wg_size ? wg_size : 1024,
+       .workgroup_size = wg_size ? wg_size : wg_size_cap,
        .use_llvm = false,
        .load_grid_size_from_user_sgpr = false,
    };
@@ -1499,7 +1503,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    aco_info.hw_stage = AC_HW_COMPUTE_SHADER;
    aco_info.wave_size = static_cast<uint8_t>(wave_size);
    aco_info.lds_size = nir->info.shared_size;
-   uint32_t aco_wg_size = wg_size ? wg_size : 1024u;
+   uint32_t aco_wg_size = wg_size ? wg_size : wg_size_cap;
    /* Mesa 27 ACO's single-wave LDS VGPR spiller (workgroup_size <= wave_size) does not
     * reset lds_m0_zero across p_call; keep workgroup_size > wave_size when indirect calls
     * are present so ACO uses scratch spilling (which properly resets scratch_rsrc at calls). */

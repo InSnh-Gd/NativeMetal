@@ -356,13 +356,20 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 (opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS))
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
+            /* Only read_write or explicit device_coherent texture stores need SCOPE_DEV;
+             * write-only access::write textures stay GL2-cached (SCOPE_CU) so downstream
+             * compute passes hit GL2 instead of flushing every texel past GL2 to MALL. */
+            const gl_access_qualifier store_access =
+                ((tex_ptr.access & GM_AIR_ACCESS_READ) != 0u || contains(name, ".device_coherent."))
+                    ? ACCESS_COHERENT
+                    : ACCESS_NON_READABLE;
             if (opts_.bindless) {
                 nir_def *h = make_tex_bindless_handle(tex_ptr);
                 struct _nir_bindless_image_store_indices idx{};
                 idx.image_dim = store_dim;
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
-                idx.access = ACCESS_COHERENT;
+                idx.access = store_access;
                 idx.src_type = store_src_type;
                 _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, lod, idx);
             } else {
@@ -370,7 +377,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 idx.image_dim = store_dim;
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
-                idx.access = ACCESS_COHERENT;
+                idx.access = store_access;
                 idx.src_type = store_src_type;
                 _nir_build_image_store(&b_, nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index)),
                                        coord, eff_sample_idx, color, lod, idx);
