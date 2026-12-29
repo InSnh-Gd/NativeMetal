@@ -2345,7 +2345,7 @@ test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *tar
    }
 
    for (int split = 0; split <= 1; ++split) {
-      const uint32_t expected_lds = split ? 10752u : 5376u;
+      const uint32_t expected_lds = split ? 8192u : 5376u;
       for (uint32_t conv_path = 0u; conv_path <= 2u; ++conv_path) {
          for (uint32_t epi = 0u; epi <= 6u; ++epi) {
             gm_mps_nhwc_conv2d_wmma_key key{};
@@ -2360,9 +2360,9 @@ test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *tar
             const bool has_vec4_load = (res.disasm.find("global_load_dwordx4") != std::string::npos);
             const bool has_vec4_store = (res.disasm.find("global_store_dwordx4") != std::string::npos);
             if (!res.ok || res.wave_size != 32u || res.config.lds_size < expected_lds ||
-                res.config.lds_size > expected_lds + 512u || res.config.scratch_bytes_per_wave != 0u ||
-                res.config.spilled_vgprs != 0u || wmma_cnt < min_wmma ||
-                !has_vec4_load || !has_vec4_store || (need_exp && !has_exp)) {
+                res.config.lds_size > expected_lds + 512u || res.config.num_vgprs > 96u ||
+                res.config.scratch_bytes_per_wave != 0u || res.config.spilled_vgprs != 0u ||
+                wmma_cnt < min_wmma || !has_vec4_load || !has_vec4_store || (need_exp && !has_exp)) {
                std::fprintf(stderr,
                             "FAIL(%s): mps_nhwc_conv2d split=%d p=%u e=%u ok=%d wave=%u lds=%u "
                             "vgpr=%u scratch=%u spV=%u wmma=%zu v4ld=%d v4st=%d exp=%d err=%s\n",
@@ -2631,6 +2631,11 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
       AirInst ze; ze.kind = InstKind::Cast; ze.opcode = 1; /* ZExt */ ze.type_id = 1; ze.operands = {v16};
       return emit(std::move(ze));
    };
+   if (tc.conv_kind == 1u && tc.extra_mode == 6u) {
+      /* Real macOS 26 1x1 kernels (0x172d7) read +40/+48 without +44/+64/+52. */
+      use_b26(40u);
+      use_b26(48u);
+   }
    if (tc.conv_kind >= 2u) {
       use_b26(24u);
       use_b26(40u);
@@ -2838,6 +2843,7 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
        {"sig_b_narrow_i16_stride",kRaw,       2, 3, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true,  1, true},
        {"sig_b_kxk_no_kh_load",   kRaw,       2, 2, 2, true,  5, true,  false, false, false, false, false, false, true,  false, true,  2, true},
        {"sig_b_unrolled_2x_fmul", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  3, true},
+       {"sig_b_1x1_with_kw_wsk",  kRaw,       2, 1, 1, false, 5, true,  false, false, false, false, false, false, true,  false, true,  6, true},
        /* Negative fail-closed cases */
        {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false, 0, false},
        {"neg_no_simd32",          kRaw,       1, 1, 0, false, 5, false, false, false, false, false, false, false, false, false, false, 0, false},
@@ -2854,7 +2860,7 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
       if (run_mps_prover_case(nir_opts, tc) != 0)
          return 1;
    }
-   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (17 positive + 10 negative cases)\n", target_name);
+   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (18 positive + 10 negative cases)\n", target_name);
    return 0;
 }
 

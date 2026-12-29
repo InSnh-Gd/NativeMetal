@@ -466,9 +466,13 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
    const struct ac_shader_args *args = &gargs->ac;
    const struct ac_arg stage_table_va_arg = gargs->stage_table_va;
 
-   /* Cube gradients have no hardware form; this turns them into an explicit LOD. */
+   /* Lower cube gradients, fold txf constant offsets, convert invalid implicit LODs
+    * in compute to explicit lod 0, and simplify constant-gradient txd (matching RADV). */
    nir_lower_tex_options tex_opts = {};
    tex_opts.lower_txd_cube_map = true;
+   tex_opts.lower_txf_offset = true;
+   tex_opts.lower_invalid_implicit_lod = true;
+   tex_opts.optimize_txd = true;
    NIR_PASS(_, nir, nir_lower_tex, &tex_opts);
 
    lower_divergent_descriptor_slots(nir);

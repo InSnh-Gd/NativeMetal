@@ -1030,8 +1030,8 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         constexpr uint32_t kKxKCore = kB26_24 | kB26_40 | kB26_48;
         const bool has_kxk_core = (b26_mask & kKxKCore) == kKxKCore;
         uint8_t conv_kind = 0u;
-        if (!reads_kh && !reads_pad && !reads_stride && (b26_mask & (kB26_40 | kB26_48)) == 0u) {
-            conv_kind = 1u; /* 1x1 */
+        if (!reads_kh && !reads_pad && !reads_stride) {
+            conv_kind = 1u; /* 1x1 (matches 0.3.2: real 1x1 shaders may read +40/+48) */
         } else if (reads_pad && !reads_stride && has_kxk_core) {
             conv_kind = 2u; /* KxK stride 1 (kh at +44 may be constant-folded/unrolled) */
         } else if (reads_pad && reads_stride && has_kxk_core) {
@@ -1051,7 +1051,8 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             kProvShared = 1u << 3,
             kProvBad    = 1u << 4,
         };
-        auto eval_prov = [&](nir_def *root, bool allow_shared) -> uint32_t {
+        auto eval_prov = [&](nir_def *root, bool allow_raw_shared,
+                             const std::unordered_set<const nir_variable *> *dirty_shared_vars) -> uint32_t {
             std::unordered_map<const nir_def *, uint32_t> memo;
             std::unordered_set<const nir_def *> visiting;
             auto rec = [&](auto &self, nir_def *d, int depth) -> uint32_t {
@@ -1091,12 +1092,15 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             break;
                         }
                         case nir_intrinsic_load_shared:
-                            res = allow_shared ? kProvShared : kProvBad;
+                            res = allow_raw_shared ? kProvShared : kProvBad;
                             break;
                         case nir_intrinsic_load_deref: {
                             nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
                             if (dr && nir_deref_mode_is(dr, nir_var_mem_shared)) {
-                                res = allow_shared ? kProvShared : kProvBad;
+                                const nir_variable *sv = nir_deref_instr_get_variable(dr);
+                                const bool var_clean =
+                                    dirty_shared_vars && sv && dirty_shared_vars->count(sv) == 0u;
+                                res = (var_clean || allow_raw_shared) ? kProvShared : kProvBad;
                             }
                             break;
                         }
@@ -1155,21 +1159,25 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
 
         uint32_t other_fmul_count = fmul_count;
         if (fmul_count > 1u) {
-            bool shared_clean = true;
+            bool raw_shared_clean = true;
+            std::unordered_set<const nir_variable *> dirty_shared_vars;
             nir_foreach_function_impl (impl, b_.shader) {
                 nir_foreach_block (block, impl) {
                     nir_foreach_instr (instr, block) {
                         if (instr->type != nir_instr_type_intrinsic) continue;
                         auto *intr = nir_instr_as_intrinsic(instr);
                         if (intr->intrinsic == nir_intrinsic_store_shared) {
-                            if ((eval_prov(intr->src[0].ssa, false) & kProvBad) != 0u) {
-                                shared_clean = false;
+                            if ((eval_prov(intr->src[0].ssa, false, nullptr) & kProvBad) != 0u) {
+                                raw_shared_clean = false;
                             }
                         } else if (intr->intrinsic == nir_intrinsic_store_deref) {
                             nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
                             if (dr && nir_deref_mode_is(dr, nir_var_mem_shared) &&
-                                (eval_prov(intr->src[1].ssa, false) & kProvBad) != 0u) {
-                                shared_clean = false;
+                                (eval_prov(intr->src[1].ssa, false, nullptr) & kProvBad) != 0u) {
+                                if (const nir_variable *sv = nir_deref_instr_get_variable(dr))
+                                    dirty_shared_vars.insert(sv);
+                                else
+                                    raw_shared_clean = false;
                             }
                         }
                     }
@@ -1177,13 +1185,19 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             }
             other_fmul_count = 0u;
             for (const nir_alu_instr *fm : fmul_instrs) {
-                const bool same_scalar =
-                    (fm->src[0].src.ssa == fm->src[1].src.ssa &&
-                     fm->src[0].swizzle[0] == fm->src[1].swizzle[0]);
-                const uint32_t p0 = eval_prov(fm->src[0].src.ssa, shared_clean);
-                const uint32_t p1 = eval_prov(fm->src[1].src.ssa, shared_clean);
+                bool same_op = (fm->src[0].src.ssa == fm->src[1].src.ssa);
+                if (same_op) {
+                    for (unsigned c = 0u; c < fm->def.num_components; ++c) {
+                        if (fm->src[0].swizzle[c] != fm->src[1].swizzle[c]) {
+                            same_op = false;
+                            break;
+                        }
+                    }
+                }
+                const uint32_t p0 = eval_prov(fm->src[0].src.ssa, raw_shared_clean, &dirty_shared_vars);
+                const uint32_t p1 = eval_prov(fm->src[1].src.ssa, raw_shared_clean, &dirty_shared_vars);
                 bool is_dot = false;
-                if (!same_scalar && (p0 & kProvBad) == 0u && (p1 & kProvBad) == 0u) {
+                if (!same_op && (p0 & kProvBad) == 0u && (p1 & kProvBad) == 0u) {
                     constexpr uint32_t kData = kProvSrc | kProvWt | kProvShared;
                     if ((p0 & kData) != 0u && (p1 & kData) != 0u) {
                         if (((p0 | p1) & kProvShared) != 0u) {

@@ -9,31 +9,102 @@ namespace detail {
 
 namespace {
 struct ModuleTexRwUsage {
-    bool has_writes = true;
-    bool has_reads = true;
-};
+    uint64_t read_slots = 0ULL;
+    uint64_t write_slots = 0ULL;
+    bool unknown_read = true;
+    bool unknown_write = true;
 
-static ModuleTexRwUsage analyze_module_tex_rw(const AirModule *mod, const AirFunction *entry_fn) {
-    const char *no_opt = std::getenv("GARNET_NO_TEX_RW_OPT");
-    if ((no_opt && std::strcmp(no_opt, "1") == 0) || !mod || !entry_fn) {
-        return {true, true};
+    bool slot_written(const PointerRef &p) const {
+        if (unknown_write) return true;
+        const bool is_direct = (p.kind == PtrKind::Texture && !p.global_va &&
+                                !p.is_resource_array_ptr && p.metal_index < 64u &&
+                                p.desc_slot >= 32u && p.desc_slot < 160u);
+        if (is_direct) return ((write_slots >> p.metal_index) & 1ULL) != 0ULL;
+        return write_slots != 0ULL;
     }
 
-    ModuleTexRwUsage u{false, false};
+    bool slot_read(const PointerRef &p) const {
+        if (unknown_read) return true;
+        const bool is_direct = (p.kind == PtrKind::Texture && !p.global_va &&
+                                !p.is_resource_array_ptr && p.metal_index < 64u &&
+                                p.desc_slot >= 32u && p.desc_slot < 160u);
+        if (is_direct) return ((read_slots >> p.metal_index) & 1ULL) != 0ULL;
+        return read_slots != 0ULL;
+    }
+};
+
+static void trace_entry_tex_slots(const AirFunction *entry_fn,
+                                  uint32_t tex_val_id,
+                                  const std::unordered_map<uint32_t, uint32_t> &arg_slot_map,
+                                  uint64_t &out_mask,
+                                  bool &out_unknown) {
+    if (!entry_fn || tex_val_id == 0u) {
+        out_unknown = true;
+        return;
+    }
+    std::vector<uint32_t> wl;
+    std::unordered_set<uint32_t> seen;
+    wl.push_back(tex_val_id);
+    seen.insert(tex_val_id);
+    for (size_t i = 0; i < wl.size(); ++i) {
+        const uint32_t vid = wl[i];
+        if (auto it = arg_slot_map.find(vid); it != arg_slot_map.end()) {
+            out_mask |= (1ULL << it->second);
+            continue;
+        }
+        const AirInst *ins = entry_fn->get_inst(vid);
+        if (!ins) {
+            out_unknown = true;
+            continue;
+        }
+        if (ins->kind == InstKind::Cast && !ins->operands.empty()) {
+            if (seen.insert(ins->operands[0]).second) wl.push_back(ins->operands[0]);
+        } else if (ins->kind == InstKind::Select && ins->operands.size() >= 3u) {
+            if (seen.insert(ins->operands[1]).second) wl.push_back(ins->operands[1]);
+            if (seen.insert(ins->operands[2]).second) wl.push_back(ins->operands[2]);
+        } else if (ins->kind == InstKind::Phi && !ins->phi.empty()) {
+            for (const auto &inc : ins->phi) {
+                if (inc.val_id != 0u && seen.insert(inc.val_id).second) wl.push_back(inc.val_id);
+            }
+        } else {
+            out_unknown = true;
+        }
+    }
+}
+
+static ModuleTexRwUsage analyze_entry_tex_rw(const AirModule *mod,
+                                             const AirFunction *entry_fn,
+                                             const AirEntryPointMeta &entry) {
+    const char *no_opt = std::getenv("GARNET_NO_TEX_RW_OPT");
+    if ((no_opt && std::strcmp(no_opt, "1") == 0) || !mod || !entry_fn) {
+        return {~0ULL, ~0ULL, true, true};
+    }
+
+    std::unordered_map<uint32_t, uint32_t> arg_slot_map;
+    for (const auto &am : entry.inputs) {
+        if (am.kind != AirArgKind::Texture || am.location_index >= 64u || am.array_length > 1u)
+            continue;
+        if (am.arg_index < entry_fn->arg_value_ids.size()) {
+            arg_slot_map[entry_fn->arg_value_ids[am.arg_index]] = am.location_index;
+        }
+    }
+
+    ModuleTexRwUsage u{0ULL, 0ULL, false, false};
     std::vector<const AirFunction *> wl;
     std::unordered_set<const AirFunction *> seen;
     wl.push_back(entry_fn);
     seen.insert(entry_fn);
-    for (size_t fi = 0; fi < wl.size() && !(u.has_writes && u.has_reads); ++fi) {
+    for (size_t fi = 0; fi < wl.size() && !(u.unknown_write && u.unknown_read); ++fi) {
         const AirFunction *fn = wl[fi];
         if (!fn || fn->is_declaration) continue;
+        const bool is_entry = (fn == entry_fn);
         for (const auto &bb : fn->blocks) {
             for (const auto &mi : bb.insts) {
                 if (mi.kind != InstKind::Call) continue;
                 const AirFunction *cf = mod->lookup_function(mi.callee_val_id);
                 if (!cf) {
-                    u.has_writes = true;
-                    u.has_reads = true;
+                    u.unknown_write = true;
+                    u.unknown_read = true;
                     break;
                 }
                 if (!cf->is_declaration) {
@@ -41,25 +112,35 @@ static ModuleTexRwUsage analyze_module_tex_rw(const AirModule *mod, const AirFun
                     continue;
                 }
                 const std::string &cn = cf->name;
+                bool is_w = false;
+                bool is_r = false;
                 if (starts_with(cn, "air.write_texture_") ||
                     starts_with(cn, "air.write_imageblock_slice_to_texture_")) {
-                    u.has_writes = true;
+                    is_w = true;
                 } else if (starts_with(cn, "air.atomic_fetch_") ||
                            starts_with(cn, "air.atomic_exchange_explicit_texture_") ||
                            starts_with(cn, "air.atomic_compare_exchange_weak_explicit_texture_")) {
                     if (cn.find("_texture_") != std::string::npos) {
-                        u.has_writes = true;
-                        u.has_reads = true;
+                        is_w = true;
+                        is_r = true;
                     }
                 } else if (starts_with(cn, "air.read_texture_") ||
                            starts_with(cn, "air.read_depth_") ||
                            starts_with(cn, "air.block_read_texture_") ||
                            starts_with(cn, "air.sample_") ||
                            starts_with(cn, "air.gather_")) {
-                    u.has_reads = true;
+                    is_r = true;
+                }
+                if (!is_w && !is_r) continue;
+                if (is_entry && !mi.operands.empty()) {
+                    if (is_w) trace_entry_tex_slots(entry_fn, mi.operands[0], arg_slot_map, u.write_slots, u.unknown_write);
+                    if (is_r) trace_entry_tex_slots(entry_fn, mi.operands[0], arg_slot_map, u.read_slots, u.unknown_read);
+                } else {
+                    if (is_w) u.unknown_write = true;
+                    if (is_r) u.unknown_read = true;
                 }
             }
-            if (u.has_writes && u.has_reads) break;
+            if (u.unknown_write && u.unknown_read) break;
         }
     }
     return u;
@@ -415,14 +496,14 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 (opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS))
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
-            /* Only read_write textures in kernels that actually read textures (or explicit
-             * device_coherent stores) need SCOPE_DEV; write-only textures or read_write
-             * textures in write-only kernels stay GL2-cached (SCOPE_CU). */
+            /* Per-slot texture RW coherence: only read_write texture slots that are ALSO read
+             * in the shader (or explicit device_coherent stores) need SCOPE_DEV; write-only
+             * slots stay GL2/L0 cached (SCOPE_CU) even when another texture slot is read. */
             const AirFunction *entry_fn = cur_mod_->lookup_function(entry_.func_val_id);
-            const ModuleTexRwUsage tex_rw = analyze_module_tex_rw(cur_mod_, entry_fn);
+            const ModuleTexRwUsage tex_rw = analyze_entry_tex_rw(cur_mod_, entry_fn, entry_);
             const gl_access_qualifier store_access =
                 (contains(name, ".device_coherent.") ||
-                 (((tex_ptr.access & GM_AIR_ACCESS_READ) != 0u) && tex_rw.has_reads))
+                 (((tex_ptr.access & GM_AIR_ACCESS_READ) != 0u) && tex_rw.slot_read(tex_ptr)))
                     ? ACCESS_COHERENT
                     : ACCESS_NON_READABLE;
             if (opts_.bindless) {
@@ -763,9 +844,9 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 nir_intrinsic_set_image_array(load, is_array);
                 nir_intrinsic_set_format(load, PIPE_FORMAT_NONE);
                 const AirFunction *entry_fn_cube = cur_mod_->lookup_function(entry_.func_val_id);
-                const ModuleTexRwUsage tex_rw_cube = analyze_module_tex_rw(cur_mod_, entry_fn_cube);
+                const ModuleTexRwUsage tex_rw_cube = analyze_entry_tex_rw(cur_mod_, entry_fn_cube, entry_);
                 if (contains(name, ".device_coherent.") ||
-                    (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_cube.has_writes)) {
+                    (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_cube.slot_written(rtex_ptr))) {
                     nir_intrinsic_set_access(load, ACCESS_COHERENT);
                 }
                 nir_intrinsic_set_dest_type(load, dest_alu);
@@ -803,15 +884,14 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             }
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
 
-            // A texture instruction may be merged with, or moved across, the shader's own writes
-            // or device-coherent writes. Writable textures in shaders that perform texture writes
-            // (or explicit device_coherent reads) therefore use an ACCESS_COHERENT image load;
-            // read_write textures in read-only shaders safely stay on L0-cached txf.
+            // Per-slot texture RW coherence: only writable texture slots that are ALSO written
+            // in the shader (or explicit device_coherent reads) need an ACCESS_COHERENT image load;
+            // read-only slots safely stay on L0-cached txf (SCOPE_CU) even when another slot is written.
             const bool is_dev_coh_tex = contains(name, ".device_coherent.");
             const AirFunction *entry_fn_rd = cur_mod_->lookup_function(entry_.func_val_id);
-            const ModuleTexRwUsage tex_rw_rd = analyze_module_tex_rw(cur_mod_, entry_fn_rd);
+            const ModuleTexRwUsage tex_rw_rd = analyze_entry_tex_rw(cur_mod_, entry_fn_rd, entry_);
             if (opts_.bindless &&
-                (is_dev_coh_tex || (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_rd.has_writes)) &&
+                (is_dev_coh_tex || (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_rd.slot_written(rtex_ptr))) &&
                 dim != GLSL_SAMPLER_DIM_CUBE) {
                 const bool one_sample = is_ms && opts_.single_sample;
                 nir_def *zero = nir_imm_int(&b_, 0);
@@ -1555,11 +1635,15 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
                          ? nir_vec4(&b_, nir_channel(&b_, dst_xy, 0), nir_channel(&b_, dst_xy, 1),
                                     slice32, nir_imm_int(&b_, 0))
                          : resize_vec(dst_xy, 4);
+    const AirFunction *entry_fn_ib = cur_mod_->lookup_function(entry_.func_val_id);
+    const ModuleTexRwUsage tex_rw_ib = analyze_entry_tex_rw(cur_mod_, entry_fn_ib, entry_);
     struct _nir_bindless_image_store_indices write{};
     write.image_dim = GLSL_SAMPLER_DIM_2D;
     write.image_array = is_2d_array;
     write.format = PIPE_FORMAT_NONE;
-    write.access = ACCESS_COHERENT;
+    write.access = (((args[0].ptr.access & GM_AIR_ACCESS_READ) != 0u) && tex_rw_ib.slot_read(args[0].ptr))
+                       ? ACCESS_COHERENT
+                       : ACCESS_NON_READABLE;
     write.src_type = is_fp ? nir_type_float32 : (is_signed ? nir_type_int32 : nir_type_uint32);
     _nir_build_bindless_image_store(&b_, texture, coord, nir_imm_int(&b_, 0), color, lod, write);
     nir_pop_loop(&b_, x.first);
