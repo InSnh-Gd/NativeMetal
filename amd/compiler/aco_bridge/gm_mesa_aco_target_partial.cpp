@@ -118,6 +118,11 @@ gm_mesa_choose_compute_wave_size(nir_shader *nir,
       }
    }
 
+   const bool allow_priv_stack =
+       gfx12_cs_private_stack_opt && !nir->info.internal &&
+       gm_mesa_opt_env_enabled("GARNET_GFX12_CS_PRIVATE_STACK_OPT",
+                               "GARNET_NO_GFX12_CS_PRIVATE_STACK_OPT");
+
    ac_nir_subgroup_size_options wave_opts = {};
    wave_opts.ac = &rad_info->compiler_info;
    wave_opts.cs_wave_size = 64;
@@ -126,7 +131,7 @@ gm_mesa_choose_compute_wave_size(nir_shader *nir,
    wave_opts.rt_wave_size = 32;
    wave_opts.default_subgroup_size = 64;
    wave_opts.gfx12_cs_divergent_wave32 = allow_div_w32;
-   wave_opts.gfx12_cs_private_stack_opt = gfx12_cs_private_stack_opt;
+   wave_opts.gfx12_cs_private_stack_opt = allow_priv_stack;
 
    return ac_nir_choose_subgroup_size(nir, &wave_opts);
 }
@@ -248,9 +253,13 @@ gm_mesa_lower_partial_threadgroups(nir_shader *nir,
    }
 
    const bool oblivious = !force_partition_observing && gm_mesa_is_partition_oblivious(nir);
+   const uint64_t wg_total =
+       static_cast<uint64_t>(nir->info.workgroup_size[0]) *
+       static_cast<uint64_t>(nir->info.workgroup_size[1]) *
+       static_cast<uint64_t>(nir->info.workgroup_size[2]);
    const bool has_nd_wg =
        !nir->info.workgroup_size_variable &&
-       nir->info.workgroup_size[0] > 0 &&
+       nir->info.workgroup_size[0] > 0 && wg_total >= 32u &&
        (nir->info.workgroup_size[1] > 1 || nir->info.workgroup_size[2] > 1);
    const char *force_1d_env = std::getenv("GARNET_PARTIAL_TG_1D_TILES");
    const bool force_1d_tiles = force_1d_env && std::strcmp(force_1d_env, "1") == 0;

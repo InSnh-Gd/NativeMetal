@@ -1120,14 +1120,26 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
             std::fprintf(stderr, "FAIL: %s 2D partial_tg 1D kill-switch failed\n", family_name);
             return 1;
         }
-        std::printf("PASS [%s 2D partial_tg preserve]: wg=[16,16,1] tiles=0 div=0 code_dw=%zu (1D kill-switch code_dw=%zu)\n",
+        // Tiny <32-thread 2D workgroups (4x4=16) pack into [256,1,1] grid tiles instead of half-empty waves.
+        nir_shader *nir_4x4 = build_2d_copy_nir();
+        nir_4x4->info.workgroup_size[0] = 4;
+        nir_4x4->info.workgroup_size[1] = 4;
+        gm_aco_compiled_shader res_4x4 = gm_mesa_compile_compute_nir_gfx12(nir_4x4, &rad_info, copts);
+        ralloc_free(nir_4x4);
+        if (!res_4x4.ok || !res_4x4.uses_grid_tiles || res_4x4.lowered_workgroup_size[0] != 256u) {
+            std::fprintf(stderr, "FAIL: %s tiny 4x4 partial_tg should pack into 1D grid tiles\n", family_name);
+            return 1;
+        }
+        std::printf("PASS [%s 2D partial_tg preserve]: wg=[16,16,1] tiles=0 div=0 code_dw=%zu (1D kill-switch code_dw=%zu, 4x4 tiles=1)\n",
                     family_name, res.code.size(), res_1d.code.size());
     }
 
-    // 2. GFX12 >256B per-thread private array promotes to LDS via ac_nir_lower_indirect_derefs_cs
-    //    instead of VRAM scratch; kill-switch restores scratch cleanly.
+    // 2. GFX12 private-stack policy:
+    //    - >256B..512B arrays that would spill to VRAM scratch promote to LDS (zero scratch, WGP mode).
+    //    - <=256B arrays stay in 0-LDS VGPRs (avoiding occupancy collapse & ds_load latency).
+    //    - Constant-trip-count private array loops unroll BEFORE wave-size selection (Wave64, 0 LDS).
     {
-        auto build_priv_stack_nir = [&]() -> nir_shader * {
+        auto build_priv_stack_nir = [&](unsigned arr_elems, bool const_trip) -> nir_shader * {
             nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "priv_stack_lds");
             b.shader->info.internal = false;
             b.shader->info.workgroup_size[0] = 64;
@@ -1136,13 +1148,14 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
             nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
             nir_def *src = make_res(b, 0u);
             nir_def *dst = make_res(b, 1u);
-            // 72 * 4 = 288 B > 256 B scratch threshold; 64 * 288 B = 18 KiB keeps >=4 waves/SIMD in Wave32.
             nir_variable *arr = nir_local_variable_create(
-                b.impl, glsl_array_type(glsl_float_type(), 72, 4), "hist");
+                b.impl, glsl_array_type(glsl_float_type(), arr_elems, 4), "hist");
             nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
             nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
-            nir_def *n_in = nir_load_ssbo(&b, 1, 32, src, nir_imm_int(&b, 0), .align_mul = 4);
-            nir_def *n = nir_umin(&b, n_in, nir_imm_int(&b, 72));
+            nir_def *n = const_trip
+                             ? nir_imm_int(&b, static_cast<int>(arr_elems))
+                             : nir_umin(&b, nir_load_ssbo(&b, 1, 32, src, nir_imm_int(&b, 0), .align_mul = 4),
+                                        nir_imm_int(&b, static_cast<int>(arr_elems)));
             nir_store_var(&b, acc_var, nir_imm_float(&b, 0.0f), 1);
             nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
 
@@ -1154,7 +1167,9 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
             nir_deref_instr *d = nir_build_deref_array(&b, nir_build_deref_var(&b, arr), iv);
             nir_def *val = nir_u2f32(&b, nir_iadd(&b, gid, iv));
             nir_store_deref(&b, d, val, 1);
-            nir_def *ridx = nir_iand_imm(&b, nir_ixor(&b, iv, gid), 63);
+            nir_def *ridx = const_trip
+                                ? iv
+                                : nir_iand_imm(&b, nir_ixor(&b, iv, gid), static_cast<int>(arr_elems > 32 ? 63 : 31));
             nir_deref_instr *rd = nir_build_deref_array(&b, nir_build_deref_var(&b, arr), ridx);
             nir_def *lv = nir_load_deref(&b, rd);
             nir_store_var(&b, acc_var, nir_fadd(&b, nir_load_var(&b, acc_var), lv), 1);
@@ -1167,7 +1182,7 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
         };
 
         set_env("GARNET_GFX12_CS_PRIVATE_STACK_OPT", nullptr);
-        nir_shader *nir = build_priv_stack_nir();
+        nir_shader *nir = build_priv_stack_nir(72u, false);
         gm_aco_compute_compile_options copts;
         copts.family = family;
         copts.gfx12_cs_private_stack_opt = true;
@@ -1182,18 +1197,44 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
         const bool has_scratch_ops = (res_lds.disasm.find("scratch_load_") != std::string::npos ||
                                       res_lds.disasm.find("scratch_store_") != std::string::npos);
         if (!res_lds.ok || res_lds.config.scratch_bytes_per_wave != 0u ||
-            res_lds.config.lds_size == 0u || !has_lds_ops || has_scratch_ops) {
+            res_lds.config.lds_size == 0u || !has_lds_ops || has_scratch_ops || !res_lds.config.wgp_mode) {
             std::fprintf(stderr,
-                         "FAIL: %s private-stack LDS promote: ok=%d scratch=%u lds=%u ds=%d scr_op=%d err=%s\n%s\n",
+                         "FAIL: %s private-stack LDS promote: ok=%d scratch=%u lds=%u ds=%d scr_op=%d wgp=%d err=%s\n%s\n",
                          family_name, res_lds.ok, res_lds.config.scratch_bytes_per_wave,
-                         res_lds.config.lds_size, has_lds_ops, has_scratch_ops,
+                         res_lds.config.lds_size, has_lds_ops, has_scratch_ops, res_lds.config.wgp_mode,
                          res_lds.error.c_str(), res_lds.disasm.c_str());
+            return 1;
+        }
+
+        // <=256B (128B) indirect array MUST stay in 0-LDS VGPRs under default policy (no occupancy collapse).
+        nir_shader *nir_small = build_priv_stack_nir(32u, false);
+        gm_aco_compiled_shader res_small = gm_mesa_compile_compute_nir_gfx12(nir_small, &rad_info, copts);
+        ralloc_free(nir_small);
+        if (!res_small.ok || res_small.config.lds_size != 0u ||
+            res_small.config.scratch_bytes_per_wave != 0u || res_small.wave_size != 64u) {
+            std::fprintf(stderr,
+                         "FAIL: %s 128B private array should stay 0-LDS Wave64 VGPR: ok=%d lds=%u scratch=%u wave=%u\n",
+                         family_name, res_small.ok, res_small.config.lds_size,
+                         res_small.config.scratch_bytes_per_wave, res_small.wave_size);
+            return 1;
+        }
+
+        // Constant-trip-count 128B loop unrolls BEFORE wave-size selection -> Wave64, 0 LDS, 0 scratch.
+        nir_shader *nir_unroll = build_priv_stack_nir(32u, true);
+        gm_aco_compiled_shader res_unroll = gm_mesa_compile_compute_nir_gfx12(nir_unroll, &rad_info, copts);
+        ralloc_free(nir_unroll);
+        if (!res_unroll.ok || res_unroll.config.lds_size != 0u ||
+            res_unroll.config.scratch_bytes_per_wave != 0u || res_unroll.wave_size != 64u) {
+            std::fprintf(stderr,
+                         "FAIL: %s const-trip 128B loop should unroll pre-wave-select to Wave64 0-LDS: ok=%d lds=%u scratch=%u wave=%u\n",
+                         family_name, res_unroll.ok, res_unroll.config.lds_size,
+                         res_unroll.config.scratch_bytes_per_wave, res_unroll.wave_size);
             return 1;
         }
 
         // Kill-switch test: gfx12_cs_private_stack_opt=false falls back to scratch.
         copts.gfx12_cs_private_stack_opt = false;
-        nir_shader *nir_scr = build_priv_stack_nir();
+        nir_shader *nir_scr = build_priv_stack_nir(72u, false);
         gm_aco_compiled_shader res_scr = gm_mesa_compile_compute_nir_gfx12(nir_scr, &rad_info, copts);
         ralloc_free(nir_scr);
         if (!res_scr.ok || res_scr.config.scratch_bytes_per_wave == 0u) {
@@ -1201,9 +1242,10 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
                          family_name, res_scr.ok, res_scr.config.scratch_bytes_per_wave);
             return 1;
         }
-        std::printf("PASS [%s private-stack LDS promote]: scratch %u -> 0 B, lds=%u B, wave=%u\n",
+        std::printf("PASS [%s private-stack policy]: 288B scratch %u -> 0 B (lds=%u B, wave=%u, wgp=1); 128B VGPR (lds=0, wave=%u); unroll wave=%u\n",
                     family_name, res_scr.config.scratch_bytes_per_wave,
-                    res_lds.config.lds_size, res_lds.wave_size);
+                    res_lds.config.lds_size, res_lds.wave_size,
+                    res_small.wave_size, res_unroll.wave_size);
     }
 
     // 3. Loopless algebraic + load/store vectorization (4 scalar loads -> b128) + FMA reassociation.

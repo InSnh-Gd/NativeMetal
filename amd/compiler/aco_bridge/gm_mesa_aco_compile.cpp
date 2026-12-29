@@ -879,6 +879,12 @@ gm_mesa_unroll_private_array_loops(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_deref);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+   nir_opt_peephole_select_options priv_peephole = {};
+   priv_peephole.limit = 8;
+   priv_peephole.indirect_load_ok = true;
+   priv_peephole.expensive_alu_ok = true;
+   priv_peephole.discard_ok = true;
+   const nir_opt_uub_options priv_uub = {};
    bool progress = true;
    for (int iter = 0; progress && iter < 16; ++iter) {
       progress = false;
@@ -896,6 +902,10 @@ gm_mesa_unroll_private_array_loops(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_remove_phis);
       NIR_PASS(progress, nir, gm_mesa_opt_undef_phi_cycles);
       NIR_PASS(progress, nir, opt_phi_web_single_val);
+      NIR_PASS(progress, nir, nir_opt_undef);
+      NIR_PASS(progress, nir, nir_opt_peephole_select, &priv_peephole);
+      NIR_PASS(progress, nir, nir_opt_phi_to_bool);
+      NIR_PASS(_, nir, nir_opt_uub, &priv_uub);
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_dce);
       nir_foreach_function_impl (impl, nir) {
@@ -905,6 +915,7 @@ gm_mesa_unroll_private_array_loops(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
       NIR_PASS(_, nir, nir_opt_remove_phis);
    }
+   NIR_PASS(_, nir, nir_opt_scalar_array_vars_to_vec, nir_var_function_temp);
    NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
@@ -975,16 +986,79 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-fold-indirect-grid");
    }
 
+   /* For non-cooperative-matrix shaders, eliminate constant-loop private arrays and
+    * constant LUTs BEFORE wave-size selection so ac_nir_choose_subgroup_size() never
+    * misclassifies unrolled VGPR arrays or .rodata LUTs as divergent scratch stacks. */
+   if (!nir->info.cs.has_cooperative_matrix) {
+      NIR_PASS(_, nir, nir_lower_continue_constructs);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      gm_mesa_unroll_private_array_loops(nir);
+      if (gm_mesa_opt_env_enabled("GARNET_OPT_LARGE_CONSTANTS", "GARNET_NO_OPT_LARGE_CONSTANTS")) {
+         NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
+      }
+   }
+
+   /* Evaluate whether GFX12 private-stack-to-LDS promotion should run on `s`.
+    * Live RX 9060 XT measurements showed promoting <= 256 B arrays out of VGPRs
+    * into 16-32 KiB LDS collapses occupancy and regresses filter/blur/tracking
+    * compute workloads. Restrict default LDS promotion strictly to scratch-avoidance
+    * (> 256 B..512 B arrays that would otherwise spill to VRAM scratch, with zero
+    * collateral <= 256 B VGPR arrays). Env overrides:
+    *   GARNET_GFX12_CS_PRIVATE_STACK_OPT=0 -> force scratch fallback
+    *   GARNET_GFX12_CS_PRIVATE_STACK_OPT=2 -> promote all 64..512 B arrays */
+   auto should_promote_priv_stack_to_lds = [&](const nir_shader *s) -> bool {
+      if (rad_info->gfx_level < GFX12 || !opts.gfx12_cs_private_stack_opt ||
+          s->info.internal || s->info.ray_queries != 0u ||
+          s->info.workgroup_size_variable ||
+          !gm_mesa_opt_env_enabled("GARNET_GFX12_CS_PRIVATE_STACK_OPT",
+                                   "GARNET_NO_GFX12_CS_PRIVATE_STACK_OPT")) {
+         return false;
+      }
+      const char *env = std::getenv("GARNET_GFX12_CS_PRIVATE_STACK_OPT");
+      const bool promote_all_sizes =
+          (env && (std::strcmp(env, "2") == 0 || std::strcmp(env, "all") == 0));
+      bool has_scratch_spill_var = false;
+      bool has_small_vgpr_var = false;
+      nir_foreach_function_impl (impl, s) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_deref &&
+                   intr->intrinsic != nir_intrinsic_store_deref)
+                  continue;
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (!deref || !nir_deref_mode_is_one_of(deref, nir_var_function_temp) ||
+                   !nir_deref_instr_has_indirect(deref))
+                  continue;
+               nir_variable *var = nir_deref_instr_get_variable(deref);
+               if (!var)
+                  continue;
+               unsigned sz = 0u, al = 0u;
+               glsl_get_natural_size_align_bytes(var->type, &sz, &al);
+               if (sz > 256u && sz <= 512u)
+                  has_scratch_spill_var = true;
+               else if (sz >= 64u && sz <= 256u)
+                  has_small_vgpr_var = true;
+            }
+         }
+      }
+      if (promote_all_sizes)
+         return has_scratch_spill_var || has_small_vgpr_var;
+      return has_scratch_spill_var && !has_small_vgpr_var;
+   };
+
    /* 3. Select wave size via Mesa's hoisted ac_nir_choose_subgroup_size(). */
+   const bool pre_wave_priv_lds =
+       !nir->info.cs.has_cooperative_matrix && should_promote_priv_stack_to_lds(nir);
    const unsigned wave_size = gm_mesa_choose_compute_wave_size(
        nir, rad_info, opts.requires_simdgroup_32,
-       opts.gfx12_cs_divergent_wave32, opts.gfx12_cs_private_stack_opt);
+       opts.gfx12_cs_divergent_wave32, pre_wave_priv_lds);
    nir->info.min_subgroup_size = wave_size;
    nir->info.max_subgroup_size = wave_size;
 
-   /* Lower compute function-temp indirect derefs via Mesa's GFX12 private-stack-to-LDS
-    * pass (matching RADV radv_shader_compute.c), respecting existing/typed LDS, dynamic
-    * threadgroup memory, and GARNET_GFX12_CS_PRIVATE_STACK_OPT=0 kill-switch. */
+   bool promoted_priv_to_lds = false;
    auto lower_compute_indirect_derefs = [&](nir_shader *s) {
       bool has_dynamic_shared = false;
       uint64_t unlowered_shared_bytes = 0u;
@@ -1022,22 +1096,21 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          }
       }
       const bool allow_lds_promote =
-          rad_info->gfx_level >= GFX12 && opts.gfx12_cs_private_stack_opt &&
-          !s->info.internal && s->info.ray_queries == 0u &&
-          !s->info.workgroup_size_variable && !has_dynamic_shared &&
-          gm_mesa_opt_env_enabled("GARNET_GFX12_CS_PRIVATE_STACK_OPT",
-                                  "GARNET_NO_GFX12_CS_PRIVATE_STACK_OPT");
+          !has_dynamic_shared && should_promote_priv_stack_to_lds(s);
       const uint32_t lds_cap = std::min<uint32_t>(
           ac_get_max_lds_size_per_wg(rad_info->gfx_level, MESA_SHADER_COMPUTE, false), 32768u);
       const uint32_t avail_lds =
           (unlowered_shared_bytes < lds_cap) ? (lds_cap - static_cast<uint32_t>(unlowered_shared_bytes)) : 0u;
       if (allow_lds_promote && avail_lds > s->info.shared_size) {
+         const uint32_t prev_shared = s->info.shared_size;
          const ac_nir_cs_indirect_derefs_options indirect_opts = {
              .scratch_threshold = 256,
              .max_lds_bytes = avail_lds,
              .promote_to_lds = true,
          };
          NIR_PASS(_, s, ac_nir_lower_indirect_derefs_cs, &rad_info->compiler_info, &indirect_opts);
+         if (s->info.shared_size > prev_shared)
+            promoted_priv_to_lds = true;
          NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees,
                   nir_var_shader_temp, UINT32_MAX);
       } else {
@@ -1081,12 +1154,6 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_dce);
       fold_shared_deref_ushr_indices(nir);
    } else {
-      NIR_PASS(_, nir, nir_lower_continue_constructs);
-      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-      gm_mesa_unroll_private_array_loops(nir);
-      if (gm_mesa_opt_env_enabled("GARNET_OPT_LARGE_CONSTANTS", "GARNET_NO_OPT_LARGE_CONSTANTS")) {
-         NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
-      }
       lower_compute_indirect_derefs(nir);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, nir_remove_dead_variables,
@@ -1108,6 +1175,10 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    result.lowered_workgroup_size[2] = nir->info.workgroup_size[2];
 
    nir_lower_compute_system_values_options csv_opts = {};
+   csv_opts.lower_local_invocation_index =
+       !nir->info.workgroup_size_variable &&
+       (((nir->info.workgroup_size[0] == 1) + (nir->info.workgroup_size[1] == 1) +
+         (nir->info.workgroup_size[2] == 1)) == 2);
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
    NIR_PASS(_, nir, nir_lower_system_values);
 
@@ -1417,6 +1488,11 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
        gm_mesa_opt_env_enabled("GARNET_OPT_OFFSETS", "GARNET_NO_OPT_OFFSETS");
    auto run_algebraic_opt = [&](nir_shader *s) {
       NIR_PASS(_, s, nir_opt_fp_math_ctrl);
+      nir_opt_peephole_select_options alg_peephole = {};
+      alg_peephole.limit = 8;
+      alg_peephole.indirect_load_ok = true;
+      alg_peephole.expensive_alu_ok = true;
+      alg_peephole.discard_ok = true;
       bool progress = true;
       for (int iter = 0; progress && iter < 16; ++iter) {
          progress = false;
@@ -1425,6 +1501,11 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          NIR_PASS(_, s, nir_opt_dce);
          NIR_PASS(_, s, nir_opt_constant_folding);
          NIR_PASS(_, s, nir_opt_cse);
+         NIR_PASS(progress, s, nir_opt_peephole_select, &alg_peephole);
+         NIR_PASS(_, s, nir_opt_undef);
+         NIR_PASS(_, s, nir_opt_phi_to_bool);
+         NIR_PASS(progress, s, nir_opt_remove_phis);
+         NIR_PASS(progress, s, nir_opt_dead_cf);
          NIR_PASS(progress, s, nir_opt_intrinsics);
          NIR_PASS(progress, s, nir_opt_algebraic);
          NIR_PASS(progress, s, nir_lower_pack);
@@ -1458,8 +1539,6 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    };
 
    if (gm_mesa_opt_env_enabled("GARNET_OPT_FLIP_IF_MEM", "GARNET_NO_OPT_FLIP_IF_MEM")) {
-      if (gm_mesa_nir_shader_has_loops(nir))
-         NIR_PASS(_, nir, nir_opt_licm, nullptr);
       NIR_PASS(_, nir, nir_opt_algebraic_sorts);
       if (rad_info->gfx_level >= GFX11)
          NIR_PASS(_, nir, ac_nir_opt_flip_if_for_mem_loads);
@@ -1584,7 +1663,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    const bool allow_cu_mode =
        cu_mode_lds && nir->info.shared_size > 0u && nir->info.shared_size <= 32768u &&
        wave_size == 64u && !nir->info.cs.has_cooperative_matrix &&
-       rt_res.indirect_call_count == 0u;
+       !promoted_priv_to_lds && rt_res.indirect_call_count == 0u;
    aco_opts.wgp_mode = !allow_cu_mode;
    aco_opts.family = rad_info->family;
    aco_opts.gfx_level = rad_info->gfx_level;
