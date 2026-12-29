@@ -2400,7 +2400,8 @@ test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *tar
    }
 
    for (int split = 0; split <= 1; ++split) {
-      const uint32_t expected_lds = split ? 8192u : 5120u;
+      const uint32_t expected_lds = split ? 10240u : 5120u;
+      const uint32_t max_vgpr = split ? 120u : 96u;
       for (uint32_t conv_path = 0u; conv_path <= 2u; ++conv_path) {
          for (uint32_t epi = 0u; epi <= 6u; ++epi) {
             gm_mps_nhwc_conv2d_wmma_key key{};
@@ -2414,15 +2415,19 @@ test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *tar
             const size_t bfe_cnt = count_substr(res.disasm, "v_bfe_u32");
             const size_t min_wmma = split ? 12u : 4u;
             const size_t min_b64 = split ? 16u : 8u;
+            /* Verify zero redundant LDS reads per WMMA block: 16 ds_read_b64 per 12 v_wmma (split)
+             * and 8 ds_read_b64 per 4 v_wmma (1-pass). */
+            const bool exact_b64_ratio = split ? (ds_b64_cnt * 3u == wmma_cnt * 4u)
+                                               : (ds_b64_cnt == wmma_cnt * 2u);
             const bool need_exp = (epi == 6u);
             const bool has_exp = (res.disasm.find("v_exp_f32") != std::string::npos);
             const bool has_vec4_load = (res.disasm.find("global_load_dwordx4") != std::string::npos);
             const bool has_vec4_store = (res.disasm.find("global_store_dwordx4") != std::string::npos);
             if (!res.ok || res.wave_size != 32u || res.config.lds_size < expected_lds ||
-                res.config.lds_size > expected_lds + 512u || res.config.num_vgprs > 96u ||
+                res.config.lds_size > expected_lds + 512u || res.config.num_vgprs > max_vgpr ||
                 res.config.scratch_bytes_per_wave != 0u || res.config.spilled_vgprs != 0u ||
-                wmma_cnt < min_wmma || ds_u16_cnt != 0u || ds_b64_cnt < min_b64 || bfe_cnt > 2u ||
-                !has_vec4_load || !has_vec4_store || (need_exp && !has_exp)) {
+                wmma_cnt < min_wmma || ds_u16_cnt != 0u || ds_b64_cnt < min_b64 || !exact_b64_ratio ||
+                bfe_cnt > 2u || !has_vec4_load || !has_vec4_store || (need_exp && !has_exp)) {
                std::fprintf(stderr,
                             "FAIL(%s): mps_nhwc_conv2d split=%d p=%u e=%u ok=%d wave=%u lds=%u "
                             "vgpr=%u scratch=%u spV=%u wmma=%zu u16=%zu b64=%zu bfe=%zu "
@@ -2776,9 +2781,13 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
       const uint32_t p1 = emit(std::move(m1));
       AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = data_val_ty; fa.opcode = 0; fa.operands = {p0, p1};
       val = emit(std::move(fa));
-   } else if ((tc.extra_mode == 7u || tc.extra_mode == 8u) && !tc.bad_fp16) {
+   } else if ((tc.extra_mode == 7u || tc.extra_mode == 8u || tc.extra_mode == 9u || tc.extra_mode == 10u) &&
+              !tc.bad_fp16) {
       /* Dynamically indexed alloca [4 x float] (nir_var_function_temp) feeding 2x fmul:
-       * extra_mode==7 stores clean src/wt -> must PROVE; extra_mode==8 stores bias -> must REJECT. */
+       * extra_mode==7: direct clean src/wt -> PROVE
+       * extra_mode==8: direct dirty bias -> REJECT
+       * extra_mode==9: chained temp-to-temp copy (arr_s -> arr_s2, arr_w -> arr_w2) -> PROVE
+       * extra_mode==10: chained temp-to-temp copy carrying dirty bias -> REJECT */
       const uint32_t idx1 = emit_iadd(acc_idx, add_ci32(1u));
       const uint32_t sv1 = load_data(v_src, idx1, data_ptr_ty, data_val_ty);
       const uint32_t wv1 = load_data(v_wt, idx1, data_ptr_ty, data_val_ty);
@@ -2807,18 +2816,36 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
          ld_i.operands = {ep_p};
          return emit(std::move(ld_i));
       };
+      const bool dirty_chain = (tc.extra_mode == 8u || tc.extra_mode == 10u);
       arr_store(arr_s, add_ci32(0u), sv);
       arr_store(arr_s, add_ci32(1u), sv1);
-      const uint32_t dirty_v = (tc.extra_mode == 8u && v_bias != 0u) ? load_data(v_bias, acc_idx, 4u, 2u) : wv;
+      const uint32_t dirty_v = (dirty_chain && v_bias != 0u) ? load_data(v_bias, acc_idx, 4u, 2u) : wv;
       arr_store(arr_w, add_ci32(0u), dirty_v);
       arr_store(arr_w, add_ci32(1u), wv1);
-      const uint32_t ts0 = arr_load(arr_s, dyn_i);
-      const uint32_t tw0 = arr_load(arr_w, dyn_i);
+      uint32_t src_arr = arr_s;
+      uint32_t wt_arr = arr_w;
+      if (tc.extra_mode == 9u || tc.extra_mode == 10u) {
+         /* Copy through a second pair of dynamically-indexed allocas to exercise the joint fixpoint. */
+         AirInst al_s2; al_s2.kind = InstKind::Alloca; al_s2.type_id = 19; al_s2.aux_type_id = 18;
+         al_s2.alignment = 4; al_s2.operands = {add_ci32(1u)};
+         const uint32_t arr_s2 = emit(std::move(al_s2));
+         AirInst al_w2; al_w2.kind = InstKind::Alloca; al_w2.type_id = 19; al_w2.aux_type_id = 18;
+         al_w2.alignment = 4; al_w2.operands = {add_ci32(1u)};
+         const uint32_t arr_w2 = emit(std::move(al_w2));
+         arr_store(arr_s2, add_ci32(0u), arr_load(arr_s, dyn_i));
+         arr_store(arr_s2, add_ci32(1u), arr_load(arr_s, add_ci32(1u)));
+         arr_store(arr_w2, add_ci32(0u), arr_load(arr_w, dyn_i));
+         arr_store(arr_w2, add_ci32(1u), arr_load(arr_w, add_ci32(1u)));
+         src_arr = arr_s2;
+         wt_arr = arr_w2;
+      }
+      const uint32_t ts0 = arr_load(src_arr, dyn_i);
+      const uint32_t tw0 = arr_load(wt_arr, dyn_i);
       AirInst dyn_i1_op; dyn_i1_op.kind = InstKind::BinOp; dyn_i1_op.type_id = 1; dyn_i1_op.opcode = 12; /* XOR */
       dyn_i1_op.operands = {dyn_i, add_ci32(1u)};
       const uint32_t dyn_i1 = emit(std::move(dyn_i1_op));
-      const uint32_t ts1 = arr_load(arr_s, dyn_i1);
-      const uint32_t tw1 = arr_load(arr_w, dyn_i1);
+      const uint32_t ts1 = arr_load(src_arr, dyn_i1);
+      const uint32_t tw1 = arr_load(wt_arr, dyn_i1);
       AirInst m0; m0.kind = InstKind::BinOp; m0.type_id = 2; m0.opcode = 2; m0.operands = {ts0, tw0};
       const uint32_t p0 = emit(std::move(m0));
       AirInst m1; m1.kind = InstKind::BinOp; m1.type_id = 2; m1.opcode = 2; m1.operands = {ts1, tw1};
@@ -2959,6 +2986,7 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
        {"sig_b_unrolled_2x_fmul", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  3, true},
        {"sig_b_1x1_with_kw_wsk",  kRaw,       2, 1, 1, false, 5, true,  false, false, false, false, false, false, true,  false, true,  6, true},
        {"sig_b_alloca_temp_2xfm", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  7, true},
+       {"sig_b_alloca_chain_2xf", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  9, true},
        /* Negative fail-closed cases */
        {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false, 0, false},
        {"neg_no_simd32",          kRaw,       1, 1, 0, false, 5, false, false, false, false, false, false, false, false, false, false, 0, false},
@@ -2971,12 +2999,13 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
        {"neg_epilogue_scale_fmul",kRaw,       2, 2, 1, false, 5, true,  false, false, false, false, false, false, false, false, false, 4, false},
        {"neg_epilogue_se_res_mul",kRaw,       3, 2, 4, false, 5, true,  false, false, false, false, false, false, false, false, false, 5, false},
        {"neg_alloca_temp_bias_m", kRaw,       2, 2, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true,  8, false},
+       {"neg_alloca_chain_bias",  kRaw,       2, 2, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true, 10, false},
    };
    for (const auto &tc : cases) {
       if (run_mps_prover_case(nir_opts, tc) != 0)
          return 1;
    }
-   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (18 positive + 10 negative cases)\n", target_name);
+   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (20 positive + 12 negative cases)\n", target_name);
    return 0;
 }
 

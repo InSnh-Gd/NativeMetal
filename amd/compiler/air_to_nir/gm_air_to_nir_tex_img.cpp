@@ -2,6 +2,7 @@
 // Copyright (c) 2026, UniXNU contributors
 // Adapted for Garnet Metal Compiler (AMD GFX12 native AIR frontend)
 #include "gm_air_to_nir_internal.h"
+#include <mutex>
 
 namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
@@ -142,6 +143,56 @@ static ModuleTexRwUsage analyze_entry_tex_rw(const AirModule *mod,
             }
             if (u.unknown_write && u.unknown_read) break;
         }
+    }
+    return u;
+}
+
+struct TexRwCacheState {
+    std::mutex mu;
+    std::unordered_map<const nir_shader *, ModuleTexRwUsage> map;
+};
+
+static TexRwCacheState &tex_rw_cache_state() {
+    static auto *state = new TexRwCacheState();
+    return *state;
+}
+
+struct TexRwCacheSentinel {
+    const nir_shader *shader = nullptr;
+};
+
+static void destroy_tex_rw_cache_sentinel(void *ptr) {
+    auto *sentinel = static_cast<TexRwCacheSentinel *>(ptr);
+    auto &st = tex_rw_cache_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.map.erase(sentinel->shader);
+}
+
+static ModuleTexRwUsage analyze_entry_tex_rw_cached(nir_shader *shader,
+                                                    const AirModule *mod,
+                                                    const AirFunction *entry_fn,
+                                                    const AirEntryPointMeta &entry) {
+    const char *no_opt = std::getenv("GARNET_NO_TEX_RW_OPT");
+    if ((no_opt && std::strcmp(no_opt, "1") == 0) || !mod || !entry_fn) {
+        return {~0ULL, ~0ULL, true, true};
+    }
+    if (!shader) {
+        return analyze_entry_tex_rw(mod, entry_fn, entry);
+    }
+    auto &st = tex_rw_cache_state();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (auto it = st.map.find(shader); it != st.map.end()) {
+            return it->second;
+        }
+    }
+    const ModuleTexRwUsage u = analyze_entry_tex_rw(mod, entry_fn, entry);
+    auto *sentinel = static_cast<TexRwCacheSentinel *>(ralloc_size(shader, sizeof(TexRwCacheSentinel)));
+    if (sentinel) {
+        sentinel->shader = shader;
+        ralloc_set_destructor(sentinel, destroy_tex_rw_cache_sentinel);
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.map[shader] = u;
     }
     return u;
 }
@@ -500,7 +551,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
              * in the shader (or explicit device_coherent stores) need SCOPE_DEV; write-only
              * slots stay GL2/L0 cached (SCOPE_CU) even when another texture slot is read. */
             const AirFunction *entry_fn = cur_mod_->lookup_function(entry_.func_val_id);
-            const ModuleTexRwUsage tex_rw = analyze_entry_tex_rw(cur_mod_, entry_fn, entry_);
+            const ModuleTexRwUsage tex_rw = analyze_entry_tex_rw_cached(b_.shader, cur_mod_, entry_fn, entry_);
             const gl_access_qualifier store_access =
                 (contains(name, ".device_coherent.") ||
                  (((tex_ptr.access & GM_AIR_ACCESS_READ) != 0u) && tex_rw.slot_read(tex_ptr)))
@@ -844,7 +895,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 nir_intrinsic_set_image_array(load, is_array);
                 nir_intrinsic_set_format(load, PIPE_FORMAT_NONE);
                 const AirFunction *entry_fn_cube = cur_mod_->lookup_function(entry_.func_val_id);
-                const ModuleTexRwUsage tex_rw_cube = analyze_entry_tex_rw(cur_mod_, entry_fn_cube, entry_);
+                const ModuleTexRwUsage tex_rw_cube = analyze_entry_tex_rw_cached(b_.shader, cur_mod_, entry_fn_cube, entry_);
                 if (contains(name, ".device_coherent.") ||
                     (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_cube.slot_written(rtex_ptr))) {
                     nir_intrinsic_set_access(load, ACCESS_COHERENT);
@@ -889,7 +940,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             // read-only slots safely stay on L0-cached txf (SCOPE_CU) even when another slot is written.
             const bool is_dev_coh_tex = contains(name, ".device_coherent.");
             const AirFunction *entry_fn_rd = cur_mod_->lookup_function(entry_.func_val_id);
-            const ModuleTexRwUsage tex_rw_rd = analyze_entry_tex_rw(cur_mod_, entry_fn_rd, entry_);
+            const ModuleTexRwUsage tex_rw_rd = analyze_entry_tex_rw_cached(b_.shader, cur_mod_, entry_fn_rd, entry_);
             if (opts_.bindless &&
                 (is_dev_coh_tex || (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_rd.slot_written(rtex_ptr))) &&
                 dim != GLSL_SAMPLER_DIM_CUBE) {
@@ -1636,7 +1687,7 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
                                     slice32, nir_imm_int(&b_, 0))
                          : resize_vec(dst_xy, 4);
     const AirFunction *entry_fn_ib = cur_mod_->lookup_function(entry_.func_val_id);
-    const ModuleTexRwUsage tex_rw_ib = analyze_entry_tex_rw(cur_mod_, entry_fn_ib, entry_);
+    const ModuleTexRwUsage tex_rw_ib = analyze_entry_tex_rw_cached(b_.shader, cur_mod_, entry_fn_ib, entry_);
     struct _nir_bindless_image_store_indices write{};
     write.image_dim = GLSL_SAMPLER_DIM_2D;
     write.image_array = is_2d_array;

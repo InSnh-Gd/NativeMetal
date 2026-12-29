@@ -2186,7 +2186,186 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
             }
         }
 
-        std::printf("PASS [%s SSBO vec/offset + post-NIR buffer masks]: b128/b64+offset:16=OK, wrap=sound, masks+fail-closed=OK\n",
+        // 7e. Pre-descriptor loop unroll + SSBO vectorize: a bounded 4-iteration loop
+        //     reading non-nuw ((gid << 2) + i) * 4 must unroll BEFORE descriptor lowering
+        //     and vectorize into a single GFX12 global_load_b128 (without getting trapped
+        //     inside u2u64). Also verify GARNET_PRE_DESC_UNROLL=0 kill-switch compiles cleanly.
+        {
+            auto build_ssbo_loop_shader = [&](const char *name) -> nir_shader * {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "%s", name);
+                b.shader->info.internal = false;
+                b.shader->info.workgroup_size[0] = 64;
+                b.shader->info.workgroup_size[1] = 1;
+                b.shader->info.workgroup_size[2] = 1;
+                nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+                nir_def *src = make_res(b, 0u);
+                nir_def *dst = make_res(b, 1u);
+                nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+                nir_variable *acc = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+                nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+                nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+                nir_loop *loop = nir_push_loop(&b);
+                nir_def *i_cur = nir_load_var(&b, iv);
+                nir_if *br_if = nir_push_if(&b, nir_uge_imm(&b, i_cur, 4));
+                nir_jump(&b, nir_jump_break);
+                nir_pop_if(&b, br_if);
+                nir_def *elem_idx = nir_iadd(&b, nir_ishl_imm(&b, gid, 2), i_cur);
+                nir_def *byte_off = nir_ishl_imm(&b, elem_idx, 2);
+                nir_def *v = nir_load_ssbo(&b, 1, 32, src, byte_off, .align_mul = 4);
+                nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), v), 1);
+                nir_store_var(&b, iv, nir_iadd_imm(&b, i_cur, 1), 1);
+                nir_pop_loop(&b, loop);
+                nir_store_ssbo(&b, nir_load_var(&b, acc), dst, nir_ishl_imm(&b, gid, 2),
+                               .write_mask = 1, .align_mul = 4);
+                return b.shader;
+            };
+
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = true;
+
+            nir_shader *s_on = build_ssbo_loop_shader("ssbo_pre_desc_unroll_on");
+            gm_aco_compiled_shader res_on = gm_mesa_compile_compute_nir_gfx12(s_on, &rad_info, copts);
+            ralloc_free(s_on);
+            if (!res_on.ok || !has_load_b128(res_on.disasm) ||
+                res_on.live_buffer_mask != 0x3u || res_on.written_buffer_mask != 0x2u) {
+                std::fprintf(stderr,
+                             "FAIL: %s pre-desc loop unroll SSBO b128: ok=%d l128=%d live=0x%x wr=0x%x\n%s\n",
+                             family_name, res_on.ok, has_load_b128(res_on.disasm),
+                             res_on.live_buffer_mask, res_on.written_buffer_mask, res_on.disasm.c_str());
+                return 1;
+            }
+
+            setenv("GARNET_PRE_DESC_UNROLL", "0", 1);
+            nir_shader *s_off = build_ssbo_loop_shader("ssbo_pre_desc_unroll_off");
+            gm_aco_compiled_shader res_off = gm_mesa_compile_compute_nir_gfx12(s_off, &rad_info, copts);
+            ralloc_free(s_off);
+            unsetenv("GARNET_PRE_DESC_UNROLL");
+            if (!res_off.ok) {
+                std::fprintf(stderr, "FAIL: %s GARNET_PRE_DESC_UNROLL=0 kill-switch failed: %s\n",
+                             family_name, res_off.error.c_str());
+                return 1;
+            }
+        }
+
+        // 7f. ac_nir_opt_flip_if_for_mem_loads must survive GARNET_LATE_SMEM_FLAG to ACO:
+        //     for `if (gid < bound) { v = global_load(buf0[gid]); } else { v = 0.0f; }`,
+        //     the flipped branch must emit `v_mov_b32 ... 0` BEFORE the exec swap (`s_xor_b64`)
+        //     and `global_load_b32` AFTER the exec swap (avoiding GFX12 VMEM->VALU WaW).
+        {
+            auto build_flip_if_shader = [&](const char *name) -> nir_shader * {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "%s", name);
+                b.shader->info.internal = false;
+                b.shader->info.workgroup_size[0] = 64;
+                b.shader->info.workgroup_size[1] = 1;
+                b.shader->info.workgroup_size[2] = 1;
+                nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+                nir_def *src = make_res(b, 0u);
+                nir_def *dst = make_res(b, 1u);
+                nir_def *ubo = make_res(b, 2u);
+                nir_def *bound = nir_load_ubo(&b, 1, 32, ubo, nir_imm_int(&b, 0),
+                                              .align_mul = 4, .range_base = 0, .range = 16);
+                nir_if *nif = nir_push_if(&b, nir_ult(&b, gid, bound));
+                nir_def *v_then = nir_load_ssbo(&b, 1, 32, src, nir_ishl_imm(&b, gid, 2), .align_mul = 4);
+                nir_push_else(&b, nif);
+                nir_def *v_else = nir_imm_float(&b, 0.0f);
+                nir_pop_if(&b, nif);
+                nir_def *v = nir_if_phi(&b, v_then, v_else);
+                nir_store_ssbo(&b, v, dst, nir_ishl_imm(&b, gid, 2), .write_mask = 1, .align_mul = 4);
+                return b.shader;
+            };
+
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = true;
+
+            nir_shader *s_flip = build_flip_if_shader("flip_if_mem_on");
+            gm_aco_compiled_shader res_flip = gm_mesa_compile_compute_nir_gfx12(s_flip, &rad_info, copts);
+            ralloc_free(s_flip);
+
+            setenv("GARNET_NO_OPT_FLIP_IF_MEM", "1", 1);
+            nir_shader *s_noflip = build_flip_if_shader("flip_if_mem_off");
+            gm_aco_compiled_shader res_noflip = gm_mesa_compile_compute_nir_gfx12(s_noflip, &rad_info, copts);
+            ralloc_free(s_noflip);
+            unsetenv("GARNET_NO_OPT_FLIP_IF_MEM");
+
+            auto find_any = [](const std::string &s, const char *a, const char *b) -> size_t {
+                size_t p = s.find(a);
+                if (p == std::string::npos) p = s.find(b);
+                return p;
+            };
+            const size_t flip_swap = find_any(res_flip.disasm, "s_andn2_b64", "s_xor_b64");
+            const size_t flip_ld = find_any(res_flip.disasm, "global_load_dword", "global_load_b32");
+            const size_t noflip_swap = find_any(res_noflip.disasm, "s_andn2_b64", "s_xor_b64");
+            const size_t noflip_ld = find_any(res_noflip.disasm, "global_load_dword", "global_load_b32");
+            if (!res_flip.ok || !res_noflip.ok ||
+                flip_swap == std::string::npos || flip_ld == std::string::npos || flip_ld < flip_swap ||
+                noflip_swap == std::string::npos || noflip_ld == std::string::npos || noflip_ld > noflip_swap) {
+                std::fprintf(stderr,
+                             "FAIL: %s flip_if_for_mem_loads ordering: ok=(%d,%d) flip(swap=%zu ld=%zu) noflip(swap=%zu ld=%zu)\n"
+                             "--- FLIP ON ---\n%s\n--- FLIP OFF ---\n%s\n",
+                             family_name, res_flip.ok, res_noflip.ok,
+                             flip_swap, flip_ld, noflip_swap, noflip_ld,
+                             res_flip.disasm.c_str(), res_noflip.disasm.c_str());
+                return 1;
+            }
+        }
+
+        // 7g. Post-unroll uniform global atomic subgroup coalescing: an atomic whose offset
+        //     only simplifies to a uniform value AFTER loop unroll + algebraic folding must
+        //     still be coalesced via subgroup reduction (single-lane global_atomic_add).
+        {
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "post_unroll_uniform_atomic");
+            b.shader->info.internal = false;
+            b.shader->info.workgroup_size[0] = 64;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+            nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *wg = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+            nir_def *cnt = make_res(b, 0u);
+            nir_def *dst = make_res(b, 1u);
+            nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+            nir_variable *sum = nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
+            nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+            nir_store_var(&b, sum, nir_imm_int(&b, 0), 1);
+            nir_loop *loop = nir_push_loop(&b);
+            nir_def *i_cur = nir_load_var(&b, iv);
+            nir_if *br_if = nir_push_if(&b, nir_uge_imm(&b, i_cur, 2));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, br_if);
+            // Offset looks divergent before nir_opt_algebraic simplifies (gid ^ gid) -> 0
+            // and loop unroll exposes constant i_cur; post-unroll uniform atomics must fold it.
+            nir_def *fake_div = nir_ixor(&b, gid, gid);
+            nir_def *off = nir_ishl_imm(&b, nir_iadd(&b, nir_iadd(&b, wg, i_cur), fake_div), 2);
+            nir_def *old = nir_ssbo_atomic(&b, 32, cnt, off, nir_imm_int(&b, 1),
+                                           .atomic_op = nir_atomic_op_iadd);
+            nir_store_var(&b, sum, nir_iadd(&b, nir_load_var(&b, sum), old), 1);
+            nir_store_var(&b, iv, nir_iadd_imm(&b, i_cur, 1), 1);
+            nir_pop_loop(&b, loop);
+            nir_store_ssbo(&b, nir_load_var(&b, sum), dst, nir_ishl_imm(&b, gid, 2),
+                           .write_mask = 1, .align_mul = 4);
+
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = true;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+            ralloc_free(b.shader);
+            const bool has_wave_reduce =
+                (res.disasm.find("s_bcnt1_i32_b64") != std::string::npos ||
+                 res.disasm.find("v_mbcnt_lo_u32_b32") != std::string::npos);
+            const bool has_atomic = (res.disasm.find("global_atomic_add") != std::string::npos);
+            if (!res.ok || !has_wave_reduce || !has_atomic) {
+                std::fprintf(stderr,
+                             "FAIL: %s post-unroll uniform atomic: ok=%d wave_reduce=%d atomic=%d\n%s\n",
+                             family_name, res.ok, has_wave_reduce, has_atomic, res.disasm.c_str());
+                return 1;
+            }
+        }
+
+        std::printf("PASS [%s SSBO vec/offset + post-NIR buffer masks + pre-desc unroll + flip-if + uniform-atomic]: ALL OK\n",
                     family_name);
     }
 

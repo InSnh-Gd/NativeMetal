@@ -684,6 +684,99 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
    }
 }
 
+/* Bounded NIR loop optimization & unrolling (matching RADV radv_optimize_nir,
+ * max_unroll_iterations=32). Includes nir_opt_intrinsics and nir_opt_phi_precision
+ * so 16-bit loop-carried values stay narrow for a16/d16 and packed 2x16 ALU. */
+void
+run_compute_loop_unroll_opt(nir_shader *nir)
+{
+   nir_opt_peephole_select_options peephole_opts = {};
+   peephole_opts.limit = 8;
+   peephole_opts.indirect_load_ok = true;
+   peephole_opts.expensive_alu_ok = true;
+   peephole_opts.discard_ok = true;
+   bool loop_progress = true;
+   for (int iter = 0; loop_progress && iter < 8; ++iter) {
+      loop_progress = false;
+      NIR_PASS(loop_progress, nir, nir_opt_remove_phis);
+      NIR_PASS(loop_progress, nir, gm_mesa_opt_undef_phi_cycles);
+      NIR_PASS(loop_progress, nir, nir_opt_undef);
+      NIR_PASS(loop_progress, nir, nir_opt_peephole_select, &peephole_opts);
+      NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
+      NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
+      NIR_PASS(loop_progress, nir, nir_opt_intrinsics);
+      NIR_PASS(loop_progress, nir, nir_opt_algebraic);
+      NIR_PASS(loop_progress, nir, nir_opt_phi_to_bool);
+      NIR_PASS(loop_progress, nir, nir_opt_phi_precision);
+      NIR_PASS(loop_progress, nir, nir_opt_dead_cf);
+      NIR_PASS(loop_progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(loop_progress, nir, nir_opt_loop);
+      NIR_PASS(loop_progress, nir, nir_opt_cse);
+      NIR_PASS(loop_progress, nir, nir_opt_dce);
+      bool unrolled = false;
+      NIR_PASS(unrolled, nir, nir_opt_loop_unroll);
+      if (unrolled) {
+         loop_progress = true;
+         NIR_PASS(_, nir, nir_opt_remove_phis);
+         NIR_PASS(_, nir, gm_mesa_opt_undef_phi_cycles);
+         NIR_PASS(_, nir, nir_opt_undef);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         if (!gm_mesa_nir_shader_has_loops(nir))
+            break;
+      }
+   }
+   NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+}
+
+/* Pre-descriptor loop unroll eligibility: unroll bounded loops containing SSBO/UBO
+ * accesses BEFORE descriptor lowering wraps 32-bit offsets in u2u64, while leaving
+ * private-array (>= 64 B), cooperative-matrix, ray-query, and internal shaders to
+ * their dedicated pipelines. */
+bool
+nir_should_pre_desc_unroll(const nir_shader *nir)
+{
+   if (!nir || nir->info.internal || nir->info.cs.has_cooperative_matrix ||
+       nir->info.ray_queries != 0u || !nir->options ||
+       nir->options->max_unroll_iterations == 0u)
+      return false;
+   if (!gm_mesa_opt_env_enabled("GARNET_LOOP_UNROLL", "GARNET_NO_LOOP_UNROLL") ||
+       !gm_mesa_opt_env_enabled("GARNET_PRE_DESC_UNROLL", "GARNET_NO_PRE_DESC_UNROLL"))
+      return false;
+   if (!gm_mesa_nir_shader_has_loops(nir))
+      return false;
+
+   bool has_ssbo_or_ubo = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_function_temp_variable (var, impl) {
+         if (!glsl_type_is_array(var->type) || glsl_contains_opaque(var->type))
+            continue;
+         unsigned size = 0u, align = 0u;
+         glsl_get_natural_size_align_bytes(var->type, &size, &align);
+         if (size >= 64u)
+            return false;
+      }
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_bvh8_intersect_ray_amd ||
+                op == nir_intrinsic_rq_initialize ||
+                op == nir_intrinsic_rq_proceed)
+               return false;
+            if (op == nir_intrinsic_load_ssbo || op == nir_intrinsic_store_ssbo ||
+                op == nir_intrinsic_load_ubo)
+               has_ssbo_or_ubo = true;
+         }
+      }
+   }
+   return has_ssbo_or_ubo;
+}
+
 } // namespace
 
 /* Whether an instruction accesses a private array of more than 64 bytes at a variable index. */
@@ -1236,44 +1329,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
        gm_mesa_opt_env_enabled("GARNET_LOOP_UNROLL", "GARNET_NO_LOOP_UNROLL");
    if (allow_loop_unroll && nir->options && nir->options->max_unroll_iterations > 0 &&
        gm_mesa_nir_shader_has_loops(nir)) {
-      nir_opt_peephole_select_options peephole_opts = {};
-      peephole_opts.limit = 8;
-      peephole_opts.indirect_load_ok = true;
-      peephole_opts.expensive_alu_ok = true;
-      peephole_opts.discard_ok = true;
-      bool loop_progress = true;
-      for (int iter = 0; loop_progress && iter < 8; ++iter) {
-         loop_progress = false;
-         NIR_PASS(loop_progress, nir, nir_opt_remove_phis);
-         NIR_PASS(loop_progress, nir, gm_mesa_opt_undef_phi_cycles);
-         NIR_PASS(loop_progress, nir, nir_opt_undef);
-         NIR_PASS(loop_progress, nir, nir_opt_peephole_select, &peephole_opts);
-         NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
-         NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
-         NIR_PASS(loop_progress, nir, nir_opt_algebraic);
-         NIR_PASS(loop_progress, nir, nir_opt_phi_to_bool);
-         NIR_PASS(loop_progress, nir, nir_opt_dead_cf);
-         NIR_PASS(loop_progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
-         NIR_PASS(loop_progress, nir, nir_opt_loop);
-         NIR_PASS(loop_progress, nir, nir_opt_cse);
-         NIR_PASS(loop_progress, nir, nir_opt_dce);
-         bool unrolled = false;
-         NIR_PASS(unrolled, nir, nir_opt_loop_unroll);
-         if (unrolled) {
-            loop_progress = true;
-            NIR_PASS(_, nir, nir_opt_remove_phis);
-            NIR_PASS(_, nir, gm_mesa_opt_undef_phi_cycles);
-            NIR_PASS(_, nir, nir_opt_undef);
-            NIR_PASS(_, nir, nir_opt_dead_cf);
-            NIR_PASS(_, nir, nir_opt_copy_prop);
-            NIR_PASS(_, nir, nir_opt_constant_folding);
-            NIR_PASS(_, nir, nir_opt_cse);
-            NIR_PASS(_, nir, nir_opt_dce);
-            if (!gm_mesa_nir_shader_has_loops(nir))
-               break;
-         }
-      }
-      NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+      run_compute_loop_unroll_opt(nir);
    } else if (!nir->info.internal) {
       /* Fast path for loopless shaders: single cheap CF/select cleanup without the
        * 8-iteration loop-unroll driver. */
@@ -1287,11 +1343,25 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_undef);
       NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_opts);
       NIR_PASS(_, nir, nir_opt_phi_to_bool);
+      NIR_PASS(_, nir, nir_opt_phi_precision);
    }
    if (!nir->info.internal && nir->info.ray_queries == 0u &&
        gm_mesa_opt_env_enabled("GARNET_OPT_GCM", "GARNET_NO_OPT_GCM") &&
        gm_mesa_nir_shader_has_loops(nir)) {
       NIR_PASS(_, nir, nir_opt_gcm, false);
+   }
+
+   /* Re-run uniform atomics optimization after loop unroll / algebraic / CSE so
+    * global and image atomics whose addresses simplified to uniform values collapse
+    * from per-lane GL2 atomics into a single wave-reduced atomic (matching RADV). */
+   if (allow_uniform_atomics) {
+      bool ua_post = false;
+      NIR_PASS(ua_post, nir, ac_nir_optimize_uniform_atomics);
+      if (ua_post) {
+         NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
+         NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+      }
    }
 
    /* Promote typed nir_var_mem_shared arrays to subgroup shuffles (DPP row_share) when
@@ -1471,8 +1541,8 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    NIR_PASS(vec_progress, nir, nir_opt_load_store_vectorize, &vec_opts);
    if (vec_progress) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_shrink_stores, false);
    }
+   NIR_PASS(_, nir, nir_opt_shrink_stores, false);
 
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
    if (rad_info->gfx_level >= GFX12 && opts.enable_lds_read_b128 &&
@@ -1538,8 +1608,6 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
 
    if (gm_mesa_opt_env_enabled("GARNET_OPT_FLIP_IF_MEM", "GARNET_NO_OPT_FLIP_IF_MEM")) {
       NIR_PASS(_, nir, nir_opt_algebraic_sorts);
-      if (rad_info->gfx_level >= GFX11)
-         NIR_PASS(_, nir, ac_nir_opt_flip_if_for_mem_loads);
    }
 
    lower_alu_for_gfx12(nir);
@@ -1580,6 +1648,23 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_lower_memory_model);
       NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
+   }
+
+   /* Run ac_nir_opt_flip_if_for_mem_loads strictly AFTER the last nir_opt_if (which
+    * otherwise flips the branches back and restores GFX12 VMEM->VALU WaW waitcnts)
+    * and fold the introduced inot via algebraic cleanup without re-running nir_opt_if. */
+   if (rad_info->gfx_level >= GFX11 &&
+       gm_mesa_opt_env_enabled("GARNET_OPT_FLIP_IF_MEM", "GARNET_NO_OPT_FLIP_IF_MEM")) {
+      bool flip_progress = false;
+      NIR_PASS(flip_progress, nir, ac_nir_opt_flip_if_for_mem_loads);
+      if (flip_progress) {
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_algebraic_late);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
    }
 
    /* RADV GFX12 packed 16-bit texture/image (a16/d16/g16) + 2x16-bit ALU vectorization
@@ -1775,14 +1860,18 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
       gargs.uses_stage_table = true;
    }
 
-   /* Vectorize adjacent 32-bit SSBO/UBO loads & stores BEFORE descriptor lowering
-    * wraps offsets in u2u64 (which otherwise blocks vectorization without nuw).
+   /* Unroll bounded SSBO/UBO loops and vectorize adjacent 32-bit SSBO/UBO loads &
+    * stores BEFORE descriptor lowering wraps offsets in u2u64 (which otherwise blocks
+    * cross-iteration vectorization and GFX12 offset:N folding without nuw).
     * Keep bounds_checked_modes=0 because SSBO/UBO lower to 64-bit global_load/store
     * with no V# hardware bounds clamp (so never hoist across bounds guards). */
    if (gm_mesa_opt_env_enabled("GARNET_SSBO_VECTORIZE", "GARNET_NO_SSBO_VECTORIZE")) {
       /* Preserve clean mul-add chains on shared deref indices before nir_opt_algebraic
        * turns ushr(ishl(x, sh), sh) into iand (needed by nir_opt_shared_vars_to_subgroup). */
       fold_shared_deref_ushr_indices(nir);
+      if (nir_should_pre_desc_unroll(nir)) {
+         run_compute_loop_unroll_opt(nir);
+      }
       bool pre_ssbo_progress = true;
       for (int iter = 0; pre_ssbo_progress && iter < 4; ++iter) {
          pre_ssbo_progress = false;

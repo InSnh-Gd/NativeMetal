@@ -1679,21 +1679,23 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
    if (!nir_opts || key.conv_path > 2u || key.epilogue > 6u)
       return nullptr;
 
-   /* For split_bf16, pack A (64x16x2B = 2048 B) and col-major B (64x16x2B = 2048 B) x 2 (hi+lo)
-    * into exactly 8192 B LDS so GFX12 WGP (128 KiB LDS) fits 16 waves/SIMD and ACO targets
-    * <= 96 VGPRs. Storing B col-major [64 N][kLdsBStride K] eliminates 32x scalar ds_read_u16_d16
-    * bank-conflicted reads in favor of contiguous 64-bit ds_read_b64 matching A.
-    * 1-pass BF16 uses stride 20 (5120 B <= 5376 B, 8B-aligned, zero bank conflicts on ds_read_b64). */
-   const uint32_t kLdsAStride = key.split_bf16 ? 16u : 20u;
-   const uint32_t kLdsBStride = key.split_bf16 ? 16u : 20u;
+   /* Bank-conflict-free stride 20 (40 B = 10 banks, 8B-aligned) for BOTH split_bf16 and 1-pass:
+    *   - Split: 4 planes x 64 x 20 x 2 B = 10,240 B LDS (12 WGs/WGP on GFX12 128 KiB WGP LDS,
+    *     matching <= 120 VGPRs = 12 waves/SIMD on GFX12 Wave32 with zero bank conflicts on all
+    *     16x ds_read_b64!).
+    *   - 1-pass: 2 planes x 64 x 20 x 2 B = 5,120 B LDS (16 waves/SIMD).
+    * Storing B col-major [64 N][kLdsBStride K] eliminates scalar ds_read_u16_d16 in favor of
+    * contiguous 64-bit ds_read_b64 matching A. */
+   const uint32_t kLdsAStride = 20u;
+   const uint32_t kLdsBStride = 20u;
    const uint32_t kShAHiOff = 0u;
-   const uint32_t kShABytes = 64u * kLdsAStride * 2u; /* 2048 B (split) or 2560 B (1-pass) */
+   const uint32_t kShABytes = 64u * kLdsAStride * 2u; /* 2560 B */
    const uint32_t kShBHiOff = kShAHiOff + kShABytes;
-   const uint32_t kShBBytes = 64u * kLdsBStride * 2u; /* 2048 B (split) or 2560 B (1-pass) */
+   const uint32_t kShBBytes = 64u * kLdsBStride * 2u; /* 2560 B */
    const uint32_t kShALoOff = kShBHiOff + kShBBytes;
    const uint32_t kShBLoOff = kShALoOff + kShABytes;
    /* Epilogue shOut (4 waves x 256 f32 = 4096 B) aliases shA/shB at offset 0 after the
-    * K-loop's final workgroup barrier, giving 8192 B (split) / 5120 B (1-pass) total LDS. */
+    * K-loop's final workgroup barrier, giving 10240 B (split) / 5120 B (1-pass) total LDS. */
    const uint32_t total_lds = key.split_bf16 ? (kShBLoOff + kShBBytes) : (kShBHiOff + kShBBytes);
 
    char shader_name[64];
@@ -1716,6 +1718,8 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
 
    nir_def *srcBuf = meta_slot_handle(b, 0u);
    nir_def *wtBuf = meta_slot_handle(b, 1u);
+   nir_def *srcVA = (key.conv_path != 2u) ? nir_load_vulkan_descriptor(&b, 1, 64, srcBuf) : nullptr;
+   nir_def *wtVA = (key.conv_path != 2u) ? nir_load_vulkan_descriptor(&b, 1, 64, wtBuf) : nullptr;
    nir_def *outBuf = meta_slot_handle(b, 2u);
    nir_def *biasBuf = (key.epilogue >= 1u) ? meta_slot_handle(b, 3u) : nullptr;
    nir_def *resBuf = (key.epilogue == 4u || key.epilogue == 5u) ? meta_slot_handle(b, 4u) : nullptr;
@@ -1771,7 +1775,10 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
          nir_cmat_construct(&b, &ad->def, nir_imm_float(&b, 0.0f));
       }
    }
-   nir_variable *a_frag = nir_local_variable_create(b.impl, glsl_cmat_type(&da_desc), "a_frag");
+   nir_variable *a_frag[2] = {
+       nir_local_variable_create(b.impl, glsl_cmat_type(&da_desc), "af0"),
+       nir_local_variable_create(b.impl, glsl_cmat_type(&da_desc), "af1"),
+   };
    nir_variable *b_frag[2] = {
        nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "bf0"),
        nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "bf1"),
@@ -1793,12 +1800,21 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       }
       return hi_u32;
    };
-   auto store_a_vec4_lds = [&](nir_def *byte_off, nir_def *v4) {
+   auto store_a_vec4_lds = [&](nir_def *byte_off, nir_def *v4, nir_def *valid_mask = nullptr) {
       nir_def *lp0 = nullptr, *lp1 = nullptr;
       nir_def *hp0 = split_f32x2_to_bf16(nir_channel(&b, v4, 0), nir_channel(&b, v4, 1),
                                          key.split_bf16 ? &lp0 : nullptr);
       nir_def *hp1 = split_f32x2_to_bf16(nir_channel(&b, v4, 2), nir_channel(&b, v4, 3),
                                          key.split_bf16 ? &lp1 : nullptr);
+      if (valid_mask) {
+         nir_def *z0 = nir_imm_int(&b, 0);
+         hp0 = nir_bcsel(&b, valid_mask, hp0, z0);
+         hp1 = nir_bcsel(&b, valid_mask, hp1, z0);
+         if (key.split_bf16) {
+            lp0 = nir_bcsel(&b, valid_mask, lp0, z0);
+            lp1 = nir_bcsel(&b, valid_mask, lp1, z0);
+         }
+      }
       nir_store_shared(&b, nir_vec2(&b, hp0, hp1), byte_off, .write_mask = 0x3, .align_mul = 8);
       if (key.split_bf16) {
          nir_store_shared(&b, nir_vec2(&b, lp0, lp1), nir_iadd_imm(&b, byte_off, static_cast<int>(kShALoOff)),
@@ -1808,12 +1824,18 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
    /* Transpose B on the fly into col-major shB[64 N][kLdsBStride K]:
     * w0 holds (k_even, bn_c + 0..3), w1 holds (k_even + 1, bn_c + 0..3).
     * Pack (w0[j], w1[j]) into bf16x2 u32 per N col -> 2x ds_write2_b32, zero shuffles! */
-   auto store_b_pair_lds = [&](nir_def *b_base_byte, nir_def *w0, nir_def *w1) {
+   auto store_b_pair_lds = [&](nir_def *b_base_byte, nir_def *w0, nir_def *w1, nir_def *valid_mask = nullptr) {
       const uint32_t col_stride_bytes = kLdsBStride * 2u;
+      nir_def *z0 = valid_mask ? nir_imm_int(&b, 0) : nullptr;
       for (uint32_t j = 0u; j < 4u; ++j) {
          nir_def *lo_j = nullptr;
          nir_def *hi_j = split_f32x2_to_bf16(nir_channel(&b, w0, j), nir_channel(&b, w1, j),
                                              key.split_bf16 ? &lo_j : nullptr);
+         if (valid_mask) {
+            hi_j = nir_bcsel(&b, valid_mask, hi_j, z0);
+            if (key.split_bf16)
+               lo_j = nir_bcsel(&b, valid_mask, lo_j, z0);
+         }
          nir_store_shared(&b, hi_j,
                           nir_iadd_imm(&b, b_base_byte, static_cast<int>(kShBHiOff + j * col_stride_bytes)),
                           .write_mask = 1, .align_mul = 4);
@@ -1859,9 +1881,7 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       return nir_if_phi(&b, v_fast, v_slow);
    };
 
-   auto emit_mma_tile = [&]() {
-      meta_emit_wg_shared_barrier(b);
-
+   auto emit_mma_compute = [&]() {
       /* Derive wave LDS bases locally from tid to avoid pinning VGPRs across the K-loop. */
       nir_def *sg_l = nir_ushr_imm(&b, tid, 5u);
       nir_def *sg_a_off0 = nir_imul_imm(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, sg_l, 1u), 5u),
@@ -1888,33 +1908,51 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       nir_def *sg_a_off1 = nir_iadd_imm(&b, sg_a_off0, static_cast<int>(16u * kLdsAStride * 2u));
       nir_def *sg_b_off1 = nir_iadd_imm(&b, sg_b_off0, static_cast<int>(16u * kLdsBStride * 2u));
 
-      /* Stream 1 a_frag x 2 b_frag (peak 12 frag VGPRs vs 20) so all split paths stay <= 96 VGPRs! */
-      auto run_a_pair = [&](uint32_t a_base) {
-         nir_def *a0 = a_base ? nir_iadd_imm(&b, sg_a_off0, static_cast<int>(a_base)) : sg_a_off0;
-         nir_def *a1 = a_base ? nir_iadd_imm(&b, sg_a_off1, static_cast<int>(a_base)) : sg_a_off1;
-         cmat_load_shared(a_frag, a0, kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-         cmat_mma_1x1(a_frag, b_frag[0], 0, 0);
-         cmat_mma_1x1(a_frag, b_frag[1], 0, 1);
-         cmat_load_shared(a_frag, a1, kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-         cmat_mma_1x1(a_frag, b_frag[0], 1, 0);
-         cmat_mma_1x1(a_frag, b_frag[1], 1, 1);
-      };
-
       cmat_load_shared(b_frag[0], nir_iadd_imm(&b, sg_b_off0, static_cast<int>(kShBHiOff)),
                        kLdsBStride, GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
       cmat_load_shared(b_frag[1], nir_iadd_imm(&b, sg_b_off1, static_cast<int>(kShBHiOff)),
                        kLdsBStride, GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
-      run_a_pair(kShAHiOff);
 
-      if (key.split_bf16) {
-         run_a_pair(kShALoOff);
+      if (!key.split_bf16) {
+         /* 1-pass BF16: 8x conflict-free ds_read_b64 + 4x v_wmma, peak 12 frag VGPRs. */
+         cmat_load_shared(a_frag[0], sg_a_off0, kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         cmat_mma_1x1(a_frag[0], b_frag[0], 0, 0);
+         cmat_mma_1x1(a_frag[0], b_frag[1], 0, 1);
+         cmat_load_shared(a_frag[0], sg_a_off1, kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         cmat_mma_1x1(a_frag[0], b_frag[0], 1, 0);
+         cmat_mma_1x1(a_frag[0], b_frag[1], 1, 1);
+      } else {
+         /* 3-term split BF16: ZERO redundant LDS loads (16x conflict-free ds_read_b64 vs 20x)
+          * with peak 16 frag VGPRs: a_lo*b_hi -> a_hi*b_hi (keeps a_hi[0..1] live) -> a_hi*b_lo. */
+         cmat_load_shared(a_frag[0], nir_iadd_imm(&b, sg_a_off0, static_cast<int>(kShALoOff)),
+                          kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         cmat_mma_1x1(a_frag[0], b_frag[0], 0, 0);
+         cmat_mma_1x1(a_frag[0], b_frag[1], 0, 1);
+         cmat_load_shared(a_frag[0], nir_iadd_imm(&b, sg_a_off1, static_cast<int>(kShALoOff)),
+                          kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         cmat_mma_1x1(a_frag[0], b_frag[0], 1, 0);
+         cmat_mma_1x1(a_frag[0], b_frag[1], 1, 1);
+
+         cmat_load_shared(a_frag[0], sg_a_off0, kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         cmat_mma_1x1(a_frag[0], b_frag[0], 0, 0);
+         cmat_mma_1x1(a_frag[0], b_frag[1], 0, 1);
+         cmat_load_shared(a_frag[1], sg_a_off1, kLdsAStride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         cmat_mma_1x1(a_frag[1], b_frag[0], 1, 0);
+         cmat_mma_1x1(a_frag[1], b_frag[1], 1, 1);
+
          cmat_load_shared(b_frag[0], nir_iadd_imm(&b, sg_b_off0, static_cast<int>(kShBLoOff)),
                           kLdsBStride, GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
-         cmat_load_shared(b_frag[1], nir_iadd_imm(&b, sg_b_off1, static_cast<int>(kShBLoOff)),
+         cmat_mma_1x1(a_frag[0], b_frag[0], 0, 0);
+         cmat_mma_1x1(a_frag[1], b_frag[0], 1, 0);
+         cmat_load_shared(b_frag[0], nir_iadd_imm(&b, sg_b_off1, static_cast<int>(kShBLoOff)),
                           kLdsBStride, GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
-         run_a_pair(kShAHiOff);
+         cmat_mma_1x1(a_frag[0], b_frag[0], 0, 1);
+         cmat_mma_1x1(a_frag[1], b_frag[0], 1, 1);
       }
-
+   };
+   auto emit_mma_tile = [&]() {
+      meta_emit_wg_shared_barrier(b);
+      emit_mma_compute();
       meta_emit_wg_shared_barrier(b);
    };
 
@@ -1928,7 +1966,7 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
    nir_def *bk_r1 = nir_ior_imm(&b, bk_r0, 1);                       /* 1, 3, ..., 15 */
    nir_def *bn_c = nir_ishl_imm(&b, nir_iand_imm(&b, tid, 15u), 2u); /* 0, 4, ..., 60 */
 
-   /* Derive row-1 A LDS offset via constant imm (+1024/+1280) and single col-major B base offset. */
+   /* Derive row-1 A LDS offset via constant imm (+1280) and single col-major B base offset. */
    nir_def *a_dst0_byte = nir_ishl_imm(&b, nir_iadd(&b, nir_imul_imm(&b, am_r0, static_cast<int>(kLdsAStride)), ak_c), 1u);
    nir_def *a_dst1_byte = nir_iadd_imm(&b, a_dst0_byte, static_cast<int>(32u * kLdsAStride * 2u));
    nir_def *b_dst_byte = nir_ishl_imm(&b, nir_iadd(&b, nir_imul_imm(&b, bn_c, static_cast<int>(kLdsBStride)), bk_r0), 1u);
@@ -1938,64 +1976,142 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
    nir_def *m0_ok = nir_ult(&b, m0, m_total);
    nir_def *m1_ok = nir_ult(&b, m1, m_total);
    nir_def *wg_n_bn = nir_iadd(&b, wg_n, bn_c);
-   nir_def *wg_full_m = nir_ult(&b, nir_iadd_imm(&b, wg_m, 63), m_total);
-   nir_def *wg_full_n = nir_ult(&b, nir_iadd_imm(&b, wg_n, 63), oc);
+   nir_def *n4_ok = nir_ult(&b, nir_iadd_imm(&b, wg_n_bn, 3), oc);
+   nir_def *bn_c_safe = nir_bcsel(&b, n4_ok, bn_c, nir_imm_int(&b, 0));
+   nir_def *oc_vec4_fast = nir_iand(&b, nir_ieq_imm(&b, nir_iand_imm(&b, oc, 3), 0),
+                                    nir_ult(&b, nir_iadd_imm(&b, wg_n, 3), oc));
 
    if (key.conv_path == 0u) {
-      /* Fast path 0: 1x1 convolution (pure NHWC GEMM) with strength-reduced weight strides. */
+      /* Fast path 0: 1x1 convolution (pure NHWC GEMM) with software-pipelined global_load_b128
+       * overlapped against 12x/4x v_wmma and branchless safe-address clamping for partial M/N tiles. */
       nir_def *src_row0 = nir_iadd(&b, src_base_el, nir_imul(&b, m0, src_stride_x));
       nir_def *src_row1 = nir_iadd(&b, src_base_el, nir_imul(&b, m1, src_stride_x));
-      nir_def *wt_row0_init = nir_iadd(&b, nir_iadd(&b, wt_base_el, nir_imul(&b, bk_r0, wt_stride_ic)), wg_n_bn);
       nir_def *wt_step_el = nir_ishl_imm(&b, wt_stride_ic, 4u);
-      nir_def *wg_full_mn = nir_iand(&b, wg_full_m, wg_full_n);
+      nir_def *wt_stride_ic_bytes64 = nir_ishl_imm(&b, nir_u2u64(&b, wt_stride_ic), 2u);
+      nir_def *wt_step_bytes64 = nir_ishl_imm(&b, nir_u2u64(&b, wt_stride_ic), 6u);
+      nir_def *k_main = nir_iand_imm(&b, ic, static_cast<int>(~15u));
+      nir_def *p0_fast_ok = nir_iand(&b, oc_vec4_fast, nir_ine_imm(&b, m_total, 0));
 
-      nir_variable *k0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "k0");
-      nir_variable *wt_row0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "wt_r0");
-      nir_store_var(&b, k0_var, nir_imm_int(&b, 0), 1);
-      nir_store_var(&b, wt_row0_var, wt_row0_init, 1);
-      nir_loop *k_loop = nir_push_loop(&b);
-      nir_def *k0 = nir_load_var(&b, k0_var);
-      nir_if *k_done = nir_push_if(&b, nir_uge(&b, k0, ic));
-      nir_jump(&b, nir_jump_break);
-      nir_pop_if(&b, k_done);
-
-      nir_def *k_a = nir_iadd(&b, k0, ak_c);
-      nir_def *wt_row0 = nir_load_var(&b, wt_row0_var);
-      nir_def *wt_row1 = nir_iadd(&b, wt_row0, wt_stride_ic);
-
-      nir_if *fast_tile = nir_push_if(&b, nir_iand(&b, wg_full_mn, nir_ult(&b, nir_iadd_imm(&b, k0, 15), ic)));
+      nir_if *p0_fast_if = nir_push_if(&b, p0_fast_ok);
       {
-         /* Uniform interior K-tile: pair A loads then B loads so peak VGPRs stay <= 96. */
-         nir_def *v0 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, src_row0, k_a), 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         nir_def *v1 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, src_row1, k_a), 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         store_a_vec4_lds(a_dst0_byte, v0);
-         store_a_vec4_lds(a_dst1_byte, v1);
-         nir_def *w0 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row0, 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         nir_def *w1 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row1, 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         store_b_pair_lds(b_dst_byte, w0, w1);
+         nir_def *src_off0 = nir_u2u64(&b, nir_ishl_imm(&b, nir_iadd(&b, nir_bcsel(&b, m0_ok, src_row0, src_base_el), ak_c), 2u));
+         nir_def *src_off1 = nir_u2u64(&b, nir_ishl_imm(&b, nir_iadd(&b, nir_bcsel(&b, m1_ok, src_row1, src_base_el), ak_c), 2u));
+         nir_def *wt_off = nir_u2u64(&b, nir_ishl_imm(&b, nir_iadd(&b, nir_iadd(&b, wt_base_el, nir_imul(&b, bk_r0, wt_stride_ic)),
+                                                                   nir_iadd(&b, wg_n, bn_c_safe)), 2u));
+
+         nir_if *has_main = nir_push_if(&b, nir_ine_imm(&b, k_main, 0));
+         {
+            /* Prologue: load tile 0 (k0 = 0), convert & store to LDS, barrier. */
+            nir_def *p_v0 = nir_load_global(&b, 4, 32, nir_iadd(&b, srcVA, src_off0), .access = ro_acc, .align_mul = 4);
+            nir_def *p_v1 = nir_load_global(&b, 4, 32, nir_iadd(&b, srcVA, src_off1), .access = ro_acc, .align_mul = 4);
+            nir_def *p_w0 = nir_load_global(&b, 4, 32, nir_iadd(&b, wtVA, wt_off), .access = ro_acc, .align_mul = 4);
+            nir_def *p_w1 = nir_load_global(&b, 4, 32, nir_iadd(&b, nir_iadd(&b, wtVA, wt_stride_ic_bytes64), wt_off),
+                                            .access = ro_acc, .align_mul = 4);
+            store_a_vec4_lds(a_dst0_byte, p_v0, m0_ok);
+            store_a_vec4_lds(a_dst1_byte, p_v1, m1_ok);
+            store_b_pair_lds(b_dst_byte, p_w0, p_w1, n4_ok);
+            meta_emit_wg_shared_barrier(b);
+
+            /* Peeled software-pipelined K-loop: prefetch tile k_next while computing tile k_next-16. */
+            nir_if *has_multi = nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, 16), k_main));
+            {
+               nir_variable *kn_var = nir_local_variable_create(b.impl, glsl_uint_type(), "k_next");
+               nir_variable *sva_var = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "src_va");
+               nir_variable *wva_var = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "wt_va");
+               nir_store_var(&b, kn_var, nir_imm_int(&b, 16), 1);
+               nir_store_var(&b, sva_var, nir_iadd_imm(&b, srcVA, 64), 1);
+               nir_store_var(&b, wva_var, nir_iadd(&b, wtVA, wt_step_bytes64), 1);
+
+               nir_loop *k_loop = nir_push_loop(&b);
+               nir_def *kn = nir_load_var(&b, kn_var);
+               nir_def *sva = nir_load_var(&b, sva_var);
+               nir_def *wva0 = nir_load_var(&b, wva_var);
+               nir_def *wva1 = nir_iadd(&b, wva0, wt_stride_ic_bytes64);
+
+               /* 1. Issue all 4 async global_load_b128 for next tile (pure SGPR base + invariant VGPR off). */
+               nir_def *nv0 = nir_load_global(&b, 4, 32, nir_iadd(&b, sva, src_off0), .access = ro_acc, .align_mul = 4);
+               nir_def *nv1 = nir_load_global(&b, 4, 32, nir_iadd(&b, sva, src_off1), .access = ro_acc, .align_mul = 4);
+               nir_def *nw0 = nir_load_global(&b, 4, 32, nir_iadd(&b, wva0, wt_off), .access = ro_acc, .align_mul = 4);
+               nir_def *nw1 = nir_load_global(&b, 4, 32, nir_iadd(&b, wva1, wt_off), .access = ro_acc, .align_mul = 4);
+
+               /* 2. Compute current tile from LDS (16x/8x conflict-free ds_read_b64 + 12x/4x v_wmma). */
+               emit_mma_compute();
+               meta_emit_wg_shared_barrier(b);
+
+               /* 3. Convert prefetched next tile & store to LDS + barrier. */
+               store_a_vec4_lds(a_dst0_byte, nv0, m0_ok);
+               store_a_vec4_lds(a_dst1_byte, nv1, m1_ok);
+               store_b_pair_lds(b_dst_byte, nw0, nw1, n4_ok);
+               meta_emit_wg_shared_barrier(b);
+
+               nir_def *kn_next = nir_iadd_imm(&b, kn, 16);
+               nir_store_var(&b, kn_var, kn_next, 1);
+               nir_store_var(&b, sva_var, nir_iadd_imm(&b, sva, 64), 1);
+               nir_store_var(&b, wva_var, nir_iadd(&b, wva0, wt_step_bytes64), 1);
+               nir_if *k_done = nir_push_if(&b, nir_uge(&b, kn_next, k_main));
+               nir_jump(&b, nir_jump_break);
+               nir_pop_if(&b, k_done);
+               nir_pop_loop(&b, k_loop);
+            }
+            nir_pop_if(&b, has_multi);
+
+            /* Epilogue: compute last full tile & drain LDS before optional tail / shOut reuse. */
+            emit_mma_compute();
+            meta_emit_wg_shared_barrier(b);
+         }
+         nir_pop_if(&b, has_main);
+
+         /* Optional partial K%16 tail (zero overhead when ic % 16 == 0). */
+         nir_if *has_tail = nir_push_if(&b, nir_ult(&b, k_main, ic));
+         {
+            nir_def *k_a = nir_iadd(&b, k_main, ak_c);
+            nir_def *k_b0 = nir_iadd(&b, k_main, bk_r0);
+            nir_def *k_b1 = nir_iadd(&b, k_main, bk_r1);
+            nir_def *wt_row0 = nir_iadd(&b, nir_iadd(&b, wt_base_el, nir_imul(&b, k_b0, wt_stride_ic)), wg_n_bn);
+            nir_def *wt_row1 = nir_iadd(&b, wt_row0, wt_stride_ic);
+            store_a_vec4_lds(a_dst0_byte, load_f32x4_clamped(m0_ok, k_a, ic, srcBuf, nir_iadd(&b, src_row0, k_a)));
+            store_a_vec4_lds(a_dst1_byte, load_f32x4_clamped(m1_ok, k_a, ic, srcBuf, nir_iadd(&b, src_row1, k_a)));
+            nir_def *w0 = load_f32x4_clamped(nir_ult(&b, k_b0, ic), wg_n_bn, oc, wtBuf, wt_row0);
+            nir_def *w1 = load_f32x4_clamped(nir_ult(&b, k_b1, ic), wg_n_bn, oc, wtBuf, wt_row1);
+            store_b_pair_lds(b_dst_byte, w0, w1);
+            emit_mma_tile();
+         }
+         nir_pop_if(&b, has_tail);
       }
-      nir_push_else(&b, fast_tile);
+      nir_push_else(&b, p0_fast_if);
       {
+         /* Fallback for non-multiple-of-4 OC: exact clamped K-loop. */
+         nir_def *wt_row0_init = nir_iadd(&b, nir_iadd(&b, wt_base_el, nir_imul(&b, bk_r0, wt_stride_ic)), wg_n_bn);
+         nir_variable *k0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "k0");
+         nir_variable *wt_row0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "wt_r0");
+         nir_store_var(&b, k0_var, nir_imm_int(&b, 0), 1);
+         nir_store_var(&b, wt_row0_var, wt_row0_init, 1);
+         nir_loop *k_loop = nir_push_loop(&b);
+         nir_def *k0 = nir_load_var(&b, k0_var);
+         nir_if *k_done = nir_push_if(&b, nir_uge(&b, k0, ic));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, k_done);
+
+         nir_def *k_a = nir_iadd(&b, k0, ak_c);
          nir_def *k_b0 = nir_iadd(&b, k0, bk_r0);
          nir_def *k_b1 = nir_iadd(&b, k0, bk_r1);
+         nir_def *wt_row0 = nir_load_var(&b, wt_row0_var);
+         nir_def *wt_row1 = nir_iadd(&b, wt_row0, wt_stride_ic);
          store_a_vec4_lds(a_dst0_byte, load_f32x4_clamped(m0_ok, k_a, ic, srcBuf, nir_iadd(&b, src_row0, k_a)));
          store_a_vec4_lds(a_dst1_byte, load_f32x4_clamped(m1_ok, k_a, ic, srcBuf, nir_iadd(&b, src_row1, k_a)));
          nir_def *w0 = load_f32x4_clamped(nir_ult(&b, k_b0, ic), wg_n_bn, oc, wtBuf, wt_row0);
          nir_def *w1 = load_f32x4_clamped(nir_ult(&b, k_b1, ic), wg_n_bn, oc, wtBuf, wt_row1);
          store_b_pair_lds(b_dst_byte, w0, w1);
-      }
-      nir_pop_if(&b, fast_tile);
 
-      emit_mma_tile();
-      nir_store_var(&b, k0_var, nir_iadd_imm(&b, k0, 16), 1);
-      nir_store_var(&b, wt_row0_var, nir_iadd(&b, wt_row0, wt_step_el), 1);
-      nir_pop_loop(&b, k_loop);
+         emit_mma_tile();
+         nir_store_var(&b, k0_var, nir_iadd_imm(&b, k0, 16), 1);
+         nir_store_var(&b, wt_row0_var, nir_iadd(&b, wt_row0, wt_step_el), 1);
+         nir_pop_loop(&b, k_loop);
+      }
+      nir_pop_if(&b, p0_fast_if);
    } else if (key.conv_path == 1u) {
-      /* Fast path 1: KxK convolution with IC % 16 == 0 (zero div/mod/mul inside c0 loop). */
+      /* Fast path 1: KxK convolution with IC % 16 == 0 (software-pipelined c0 loop, branchless
+       * safe-address clamping for border pixels & partial OC%4==0 tiles, zero div/mod in c0). */
       nir_def *oy0 = nir_udiv(&b, m0, out_w);
       nir_def *ox0 = nir_isub(&b, m0, nir_imul(&b, oy0, out_w));
       nir_def *in_x0_base = nir_iadd(&b, nir_imul(&b, ox0, stride_x), pad_off_x);
@@ -2006,8 +2122,14 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       nir_def *in_x1_base = nir_iadd(&b, nir_imul(&b, ox1, stride_x), pad_off_x);
       nir_def *in_y1_base = nir_iadd(&b, nir_imul(&b, oy1, stride_y), pad_off_y);
       nir_def *wt_b0_off = nir_iadd(&b, nir_imul(&b, bk_r0, wt_stride_ic), wg_n_bn);
+      nir_def *wt_off_safe = nir_u2u64(&b, nir_ishl_imm(&b, nir_iadd(&b, nir_imul(&b, bk_r0, wt_stride_ic),
+                                                                     nir_iadd(&b, wg_n, bn_c_safe)), 2u));
       nir_def *wt_step_el = nir_ishl_imm(&b, wt_stride_ic, 4u);
+      nir_def *wt_stride_ic_bytes64 = nir_ishl_imm(&b, nir_u2u64(&b, wt_stride_ic), 2u);
+      nir_def *wt_step_bytes64 = nir_ishl_imm(&b, nir_u2u64(&b, wt_stride_ic), 6u);
       nir_def *zero_i = nir_imm_int(&b, 0);
+      nir_def *p1_fast_ok = nir_iand(&b, oc_vec4_fast,
+                                     nir_iand(&b, nir_ine_imm(&b, in_w, 0), nir_ine_imm(&b, in_h, 0)));
 
       nir_variable *ky_var = nir_local_variable_create(b.impl, glsl_uint_type(), "ky");
       nir_store_var(&b, ky_var, zero_i, 1);
@@ -2040,39 +2162,85 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
                                nir_imul(&b, nir_iadd(&b, nir_imul(&b, iy1, in_w), ix1), src_stride_x));
       nir_def *wt_tap = nir_iadd(&b, wt_base_el,
                                  nir_imul(&b, nir_iadd(&b, nir_imul(&b, ky, kw), kx), wt_stride_k));
-      nir_def *wave_full_in = nir_iand(&b, wg_full_n, nir_vote_all(&b, 1, nir_iand(&b, p0_ok, p1_ok)));
 
-      nir_variable *c0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "c0");
-      nir_variable *wt_row0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "wt_r0");
-      nir_store_var(&b, c0_var, zero_i, 1);
-      nir_store_var(&b, wt_row0_var, nir_iadd(&b, wt_tap, wt_b0_off), 1);
-      nir_loop *c_loop = nir_push_loop(&b);
-      nir_def *c0 = nir_load_var(&b, c0_var);
-      nir_if *c_done = nir_push_if(&b, nir_uge(&b, c0, ic));
-      nir_jump(&b, nir_jump_break);
-      nir_pop_if(&b, c_done);
-
-      nir_def *cc = nir_iadd(&b, c0, ak_c);
-      nir_def *wt_row0 = nir_load_var(&b, wt_row0_var);
-      nir_def *wt_row1 = nir_iadd(&b, wt_row0, wt_stride_ic);
-
-      nir_if *fast_c = nir_push_if(&b, wave_full_in);
+      nir_if *p1_fast_if = nir_push_if(&b, nir_iand(&b, p1_fast_ok, nir_ine_imm(&b, ic, 0)));
       {
-         /* Wave-uniform interior pixels + full OC tile: pair A then B to keep <= 96 VGPRs. */
-         nir_def *v0 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, pix0, cc), 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         nir_def *v1 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, pix1, cc), 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         store_a_vec4_lds(a_dst0_byte, v0);
-         store_a_vec4_lds(a_dst1_byte, v1);
-         nir_def *w0 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row0, 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         nir_def *w1 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row1, 2u),
-                                     .access = ro_acc, .align_mul = 4);
-         store_b_pair_lds(b_dst_byte, w0, w1);
+         nir_def *src_off0 = nir_u2u64(&b, nir_ishl_imm(&b, nir_iadd(&b, nir_bcsel(&b, p0_ok, pix0, src_base_el), ak_c), 2u));
+         nir_def *src_off1 = nir_u2u64(&b, nir_ishl_imm(&b, nir_iadd(&b, nir_bcsel(&b, p1_ok, pix1, src_base_el), ak_c), 2u));
+         nir_def *wt_va_tap = nir_iadd(&b, wtVA, nir_ishl_imm(&b, nir_u2u64(&b, wt_tap), 2u));
+
+         /* Prologue: load c0 = 0, convert & store to LDS, barrier. */
+         nir_def *p_v0 = nir_load_global(&b, 4, 32, nir_iadd(&b, srcVA, src_off0), .access = ro_acc, .align_mul = 4);
+         nir_def *p_v1 = nir_load_global(&b, 4, 32, nir_iadd(&b, srcVA, src_off1), .access = ro_acc, .align_mul = 4);
+         nir_def *p_w0 = nir_load_global(&b, 4, 32, nir_iadd(&b, wt_va_tap, wt_off_safe), .access = ro_acc, .align_mul = 4);
+         nir_def *p_w1 = nir_load_global(&b, 4, 32, nir_iadd(&b, nir_iadd(&b, wt_va_tap, wt_stride_ic_bytes64), wt_off_safe),
+                                         .access = ro_acc, .align_mul = 4);
+         store_a_vec4_lds(a_dst0_byte, p_v0, p0_ok);
+         store_a_vec4_lds(a_dst1_byte, p_v1, p1_ok);
+         store_b_pair_lds(b_dst_byte, p_w0, p_w1, n4_ok);
+         meta_emit_wg_shared_barrier(b);
+
+         /* Peeled software-pipelined c0 loop: overlap next c0 tile's 4x global_load_b128 with 12x/4x v_wmma. */
+         nir_if *has_multi = nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, 16), ic));
+         {
+            nir_variable *cn_var = nir_local_variable_create(b.impl, glsl_uint_type(), "c_next");
+            nir_variable *sva_var = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "src_va");
+            nir_variable *wva_var = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "wt_va");
+            nir_store_var(&b, cn_var, nir_imm_int(&b, 16), 1);
+            nir_store_var(&b, sva_var, nir_iadd_imm(&b, srcVA, 64), 1);
+            nir_store_var(&b, wva_var, nir_iadd(&b, wt_va_tap, wt_step_bytes64), 1);
+
+            nir_loop *c_loop = nir_push_loop(&b);
+            nir_def *cn = nir_load_var(&b, cn_var);
+            nir_def *sva = nir_load_var(&b, sva_var);
+            nir_def *wva0 = nir_load_var(&b, wva_var);
+            nir_def *wva1 = nir_iadd(&b, wva0, wt_stride_ic_bytes64);
+
+            nir_def *nv0 = nir_load_global(&b, 4, 32, nir_iadd(&b, sva, src_off0), .access = ro_acc, .align_mul = 4);
+            nir_def *nv1 = nir_load_global(&b, 4, 32, nir_iadd(&b, sva, src_off1), .access = ro_acc, .align_mul = 4);
+            nir_def *nw0 = nir_load_global(&b, 4, 32, nir_iadd(&b, wva0, wt_off_safe), .access = ro_acc, .align_mul = 4);
+            nir_def *nw1 = nir_load_global(&b, 4, 32, nir_iadd(&b, wva1, wt_off_safe), .access = ro_acc, .align_mul = 4);
+
+            emit_mma_compute();
+            meta_emit_wg_shared_barrier(b);
+
+            store_a_vec4_lds(a_dst0_byte, nv0, p0_ok);
+            store_a_vec4_lds(a_dst1_byte, nv1, p1_ok);
+            store_b_pair_lds(b_dst_byte, nw0, nw1, n4_ok);
+            meta_emit_wg_shared_barrier(b);
+
+            nir_def *cn_next = nir_iadd_imm(&b, cn, 16);
+            nir_store_var(&b, cn_var, cn_next, 1);
+            nir_store_var(&b, sva_var, nir_iadd_imm(&b, sva, 64), 1);
+            nir_store_var(&b, wva_var, nir_iadd(&b, wva0, wt_step_bytes64), 1);
+            nir_if *c_done = nir_push_if(&b, nir_uge(&b, cn_next, ic));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, c_done);
+            nir_pop_loop(&b, c_loop);
+         }
+         nir_pop_if(&b, has_multi);
+
+         /* Epilogue: compute final c0 tile & drain LDS before next tap / shOut reuse. */
+         emit_mma_compute();
+         meta_emit_wg_shared_barrier(b);
       }
-      nir_push_else(&b, fast_c);
+      nir_push_else(&b, p1_fast_if);
       {
+         /* Fallback for non-multiple-of-4 OC: exact clamped c0 loop. */
+         nir_variable *c0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "c0");
+         nir_variable *wt_row0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "wt_r0");
+         nir_store_var(&b, c0_var, zero_i, 1);
+         nir_store_var(&b, wt_row0_var, nir_iadd(&b, wt_tap, wt_b0_off), 1);
+         nir_loop *c_loop = nir_push_loop(&b);
+         nir_def *c0 = nir_load_var(&b, c0_var);
+         nir_if *c_done = nir_push_if(&b, nir_uge(&b, c0, ic));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, c_done);
+
+         nir_def *cc = nir_iadd(&b, c0, ak_c);
+         nir_def *wt_row0 = nir_load_var(&b, wt_row0_var);
+         nir_def *wt_row1 = nir_iadd(&b, wt_row0, wt_stride_ic);
+
          nir_if *p0_if = nir_push_if(&b, p0_ok);
          nir_def *lv0 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, pix0, cc), 2u),
                                       .access = ro_acc, .align_mul = 4);
@@ -2093,13 +2261,13 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
          nir_def *w0 = load_f32x4_clamped(t1, wg_n_bn, oc, wtBuf, wt_row0);
          nir_def *w1 = load_f32x4_clamped(t1, wg_n_bn, oc, wtBuf, wt_row1);
          store_b_pair_lds(b_dst_byte, w0, w1);
-      }
-      nir_pop_if(&b, fast_c);
 
-      emit_mma_tile();
-      nir_store_var(&b, c0_var, nir_iadd_imm(&b, c0, 16), 1);
-      nir_store_var(&b, wt_row0_var, nir_iadd(&b, wt_row0, wt_step_el), 1);
-      nir_pop_loop(&b, c_loop);
+         emit_mma_tile();
+         nir_store_var(&b, c0_var, nir_iadd_imm(&b, c0, 16), 1);
+         nir_store_var(&b, wt_row0_var, nir_iadd(&b, wt_row0, wt_step_el), 1);
+         nir_pop_loop(&b, c_loop);
+      }
+      nir_pop_if(&b, p1_fast_if);
 
       nir_store_var(&b, kx_var, nir_iadd_imm(&b, kx, 1), 1);
       nir_pop_loop(&b, kx_loop);

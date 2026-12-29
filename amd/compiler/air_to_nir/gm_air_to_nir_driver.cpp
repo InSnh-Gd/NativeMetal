@@ -1041,9 +1041,10 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             return;
         }
 
-        // Classify fmul instructions via backward SSA provenance to distinguish unrolled
-        // Conv2D dot-product multiplies (src * wt) from unsupported epilogue multiplies
-        // (e.g. acc * bias, acc * res, x * x, or constant scaling).
+        // Classify fmul instructions via backward SSA provenance with a joint bounded fixpoint
+        // over shared, function_temp, and shader_temp variables (plus per-constant-index slots
+        // for packed alloca_raw structs) so unrolled Conv2D dot-product multiplies (src * wt)
+        // prove cleanly while epilogue multiplies (acc * bias, acc * res, x * x, scale) fail closed.
         enum : uint32_t {
             kProvSrc    = 1u << 0,
             kProvWt     = 1u << 1,
@@ -1051,14 +1052,59 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             kProvShared = 1u << 3,
             kProvBad    = 1u << 4,
         };
-        auto eval_prov = [&](nir_def *root, bool allow_raw_shared,
-                             const std::unordered_set<const nir_variable *> *dirty_shared_vars,
-                             const std::unordered_map<const nir_variable *, uint32_t> *temp_var_prov,
-                             uint32_t *out_bad_tag = nullptr) -> uint32_t {
+        struct VarSlotKey {
+            const nir_variable *var;
+            uint32_t idx;
+            bool operator==(const VarSlotKey &o) const { return var == o.var && idx == o.idx; }
+        };
+        struct VarSlotKeyHash {
+            size_t operator()(const VarSlotKey &k) const {
+                return std::hash<const void *>{}(k.var) ^ (static_cast<size_t>(k.idx) * 2654435761u);
+            }
+        };
+        auto extract_deref_var_and_const_idx = [&](nir_deref_instr *dr, const nir_variable *&out_var,
+                                                   bool &out_has_const_idx, uint32_t &out_const_idx) {
+            out_var = dr ? nir_deref_instr_get_variable(dr) : nullptr;
+            out_has_const_idx = false;
+            out_const_idx = 0u;
+            if (!dr || !out_var) return;
+            if (dr->deref_type == nir_deref_type_var) {
+                out_has_const_idx = true;
+                out_const_idx = 0u;
+            } else if (dr->deref_type == nir_deref_type_array) {
+                nir_deref_instr *parent = nir_deref_instr_parent(dr);
+                uint64_t ci = 0u;
+                if (parent && parent->deref_type == nir_deref_type_var &&
+                    eval_const_u64(dr->arr.index.ssa, ci) && ci <= 0xffffffffull) {
+                    out_has_const_idx = true;
+                    out_const_idx = static_cast<uint32_t>(ci);
+                }
+            }
+        };
+        auto deref_mode_code = [](nir_variable_mode mode) -> uint32_t {
+            if (mode & nir_var_mem_shared) return 1u;
+            if (mode & nir_var_function_temp) return 2u;
+            if (mode & nir_var_shader_temp) return 3u;
+            if (mode & nir_var_mem_constant) return 4u;
+            return 5u;
+        };
+
+        struct ProvState {
+            uint32_t raw_shared_prov = 0u;
+            std::unordered_map<const nir_variable *, uint32_t> var_prov;
+            std::unordered_set<const nir_variable *> var_has_dyn_store;
+            std::unordered_map<VarSlotKey, uint32_t, VarSlotKeyHash> slot_prov;
+            std::unordered_map<const nir_variable *, uint32_t> var_bad_tag;
+        };
+
+        auto eval_prov = [&](nir_def *root, const ProvState &ps, bool in_fixpoint,
+                             uint32_t *out_bad_tag = nullptr, uint32_t *out_bad_mode = nullptr) -> uint32_t {
             std::unordered_map<const nir_def *, uint32_t> memo;
             std::unordered_set<const nir_def *> visiting;
-            auto record_bad = [&](const nir_instr *ins) {
+            auto record_bad = [&](const nir_instr *ins, uint32_t override_tag = 0u, uint32_t mode_c = 0u) {
+                if (out_bad_mode && *out_bad_mode == 0u && mode_c != 0u) *out_bad_mode = mode_c;
                 if (!out_bad_tag || *out_bad_tag != 0u) return;
+                if (override_tag != 0u) { *out_bad_tag = override_tag; return; }
                 if (!ins) { *out_bad_tag = 0xffffu; return; }
                 uint32_t op = 0u;
                 if (ins->type == nir_instr_type_alu)
@@ -1069,7 +1115,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             };
             auto rec = [&](auto &self, nir_def *d, int depth) -> uint32_t {
                 if (!d || depth > 24) {
-                    if (out_bad_tag && *out_bad_tag == 0u) *out_bad_tag = 0xfffeu;
+                    record_bad(nullptr, 0xfffeu);
                     return kProvBad;
                 }
                 auto it = memo.find(d);
@@ -1078,7 +1124,9 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                 nir_instr *ins = nir_def_instr(d);
                 if (!ins) { record_bad(nullptr); return kProvBad; }
                 uint32_t res = kProvBad;
-                if (ins->type == nir_instr_type_load_const) {
+                if (ins->type == nir_instr_type_undef) {
+                    res = kProvZero;
+                } else if (ins->type == nir_instr_type_load_const) {
                     auto *lc = nir_instr_as_load_const(ins);
                     bool all_zero = (lc->def.bit_size == 32u);
                     for (unsigned c = 0u; c < lc->def.num_components && all_zero; ++c) {
@@ -1106,22 +1154,56 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             }
                             break;
                         }
-                        case nir_intrinsic_load_shared:
-                            res = allow_raw_shared ? kProvShared : kProvBad;
+                        case nir_intrinsic_load_shared: {
+                            if (in_fixpoint) {
+                                res = ps.raw_shared_prov;
+                            } else if ((ps.raw_shared_prov & kProvBad) == 0u &&
+                                       (ps.raw_shared_prov & (kProvSrc | kProvWt | kProvShared)) != 0u) {
+                                res = ps.raw_shared_prov | kProvShared;
+                            } else {
+                                res = kProvBad;
+                            }
                             break;
+                        }
                         case nir_intrinsic_load_deref: {
                             nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
-                            if (dr && nir_deref_mode_is(dr, nir_var_mem_shared)) {
-                                const nir_variable *sv = nir_deref_instr_get_variable(dr);
-                                const bool var_clean =
-                                    dirty_shared_vars && sv && dirty_shared_vars->count(sv) == 0u;
-                                res = (var_clean || allow_raw_shared) ? kProvShared : kProvBad;
-                            } else if (dr && nir_deref_mode_is(dr, nir_var_function_temp) && temp_var_prov) {
-                                const nir_variable *tv = nir_deref_instr_get_variable(dr);
-                                auto pit = tv ? temp_var_prov->find(tv) : temp_var_prov->end();
-                                res = (pit != temp_var_prov->end() && pit->second != 0u)
-                                          ? pit->second
-                                          : kProvBad;
+                            const bool is_tracked_mode =
+                                dr && nir_deref_mode_is_one_of(
+                                          dr, static_cast<nir_variable_mode>(
+                                                  nir_var_mem_shared | nir_var_function_temp | nir_var_shader_temp));
+                            if (is_tracked_mode) {
+                                const nir_variable *v = nullptr;
+                                bool has_ci = false;
+                                uint32_t ci = 0u;
+                                extract_deref_var_and_const_idx(dr, v, has_ci, ci);
+                                uint32_t vp = 0u;
+                                if (v) {
+                                    if (has_ci && ps.var_has_dyn_store.count(v) == 0u) {
+                                        auto sit = ps.slot_prov.find({v, ci});
+                                        if (sit != ps.slot_prov.end()) vp = sit->second;
+                                    } else {
+                                        auto vit = ps.var_prov.find(v);
+                                        if (vit != ps.var_prov.end()) vp = vit->second;
+                                    }
+                                } else if (nir_deref_mode_is(dr, nir_var_mem_shared)) {
+                                    vp = ps.raw_shared_prov;
+                                }
+                                if (in_fixpoint) {
+                                    res = vp;
+                                } else if (vp != 0u && (vp & kProvBad) == 0u) {
+                                    res = nir_deref_mode_is(dr, nir_var_mem_shared) ? (vp | kProvShared) : vp;
+                                } else {
+                                    res = kProvBad;
+                                    uint32_t inner_tag = 0u;
+                                    if (v) {
+                                        auto bit = ps.var_bad_tag.find(v);
+                                        if (bit != ps.var_bad_tag.end() && bit->second != 0u)
+                                            inner_tag = 0x8000u | (bit->second & 0x7fffu);
+                                    }
+                                    record_bad(ins, inner_tag, deref_mode_code(dr->modes));
+                                }
+                            } else if (dr) {
+                                record_bad(ins, 0u, deref_mode_code(dr->modes));
                             }
                             break;
                         }
@@ -1154,7 +1236,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                         res |= self(self, psrc->src.ssa, depth + 1);
                     }
                     visiting.erase(d);
-                    if (res == 0u) res = kProvBad;
+                    if (res == 0u && !in_fixpoint) res = kProvBad;
                 } else if (ins->type == nir_instr_type_alu) {
                     auto *a = nir_instr_as_alu(ins);
                     visiting.insert(d);
@@ -1165,11 +1247,11 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                         for (unsigned i = 0u; i < nsrc; ++i) {
                             res |= self(self, a->src[i].src.ssa, depth + 1);
                         }
-                        if (res == 0u) res = kProvBad;
+                        if (res == 0u && !in_fixpoint) res = kProvBad;
                     } else if (a->op == nir_op_bcsel) {
                         res = self(self, a->src[1].src.ssa, depth + 1) |
                               self(self, a->src[2].src.ssa, depth + 1);
-                        if (res == 0u) res = kProvBad;
+                        if (res == 0u && !in_fixpoint) res = kProvBad;
                     } else {
                         res = kProvBad;
                     }
@@ -1185,51 +1267,79 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         uint32_t other_fmul_count = fmul_count;
         uint32_t fail_fmul_prov = 0u, fail_fmul_bad_ops = 0u;
         if (fmul_count > 1u) {
-            bool raw_shared_clean = true;
-            std::unordered_set<const nir_variable *> dirty_shared_vars;
-            std::unordered_map<const nir_variable *, uint32_t> temp_var_prov;
-            std::vector<const nir_intrinsic_instr *> temp_stores;
+            ProvState ps;
+            std::vector<const nir_intrinsic_instr *> mem_writes;
             nir_foreach_function_impl (impl, b_.shader) {
                 nir_foreach_block (block, impl) {
                     nir_foreach_instr (instr, block) {
                         if (instr->type != nir_instr_type_intrinsic) continue;
                         auto *intr = nir_instr_as_intrinsic(instr);
                         if (intr->intrinsic == nir_intrinsic_store_shared) {
-                            if ((eval_prov(intr->src[0].ssa, false, nullptr, nullptr) & kProvBad) != 0u) {
-                                raw_shared_clean = false;
-                            }
-                        } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+                            mem_writes.push_back(intr);
+                        } else if (intr->intrinsic == nir_intrinsic_store_deref ||
+                                   intr->intrinsic == nir_intrinsic_copy_deref) {
                             nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
-                            if (!dr) continue;
-                            if (nir_deref_mode_is(dr, nir_var_mem_shared)) {
-                                if ((eval_prov(intr->src[1].ssa, false, nullptr, nullptr) & kProvBad) != 0u) {
-                                    if (const nir_variable *sv = nir_deref_instr_get_variable(dr))
-                                        dirty_shared_vars.insert(sv);
-                                    else
-                                        raw_shared_clean = false;
-                                }
-                            } else if (nir_deref_mode_is(dr, nir_var_function_temp)) {
-                                temp_stores.push_back(intr);
+                            if (dr && nir_deref_mode_is_one_of(
+                                          dr, static_cast<nir_variable_mode>(
+                                                  nir_var_mem_shared | nir_var_function_temp |
+                                                  nir_var_shader_temp))) {
+                                mem_writes.push_back(intr);
                             }
                         }
                     }
                 }
             }
-            /* Compute exact per-variable provenance for nir_var_function_temp arrays (e.g.
-             * dynamically indexed local register tiles) via bounded fixpoint. Uninitialized
-             * or non-src/wt stores stay fail-closed (kProvBad). */
-            for (int iter = 0; iter < 4 && !temp_stores.empty(); ++iter) {
+            /* Joint bounded fixpoint over shared, function_temp, and shader_temp variables
+             * (bottom = 0u during iteration so cross-var / out-of-order stores never falsely taint). */
+            for (int iter = 0; iter < 6 && !mem_writes.empty(); ++iter) {
                 bool changed = false;
-                for (const nir_intrinsic_instr *st : temp_stores) {
-                    nir_deref_instr *dr = nir_src_as_deref(st->src[0]);
-                    const nir_variable *tv = dr ? nir_deref_instr_get_variable(dr) : nullptr;
-                    if (!tv) continue;
-                    const uint32_t vp =
-                        eval_prov(st->src[1].ssa, raw_shared_clean, &dirty_shared_vars, &temp_var_prov);
-                    uint32_t &cur = temp_var_prov[tv];
-                    if ((cur | vp) != cur) {
-                        cur |= vp;
-                        changed = true;
+                for (const nir_intrinsic_instr *st : mem_writes) {
+                    if (st->intrinsic == nir_intrinsic_store_shared) {
+                        const uint32_t vp = eval_prov(st->src[0].ssa, ps, true);
+                        if ((ps.raw_shared_prov | vp) != ps.raw_shared_prov) {
+                            ps.raw_shared_prov |= vp;
+                            changed = true;
+                        }
+                    } else if (st->intrinsic == nir_intrinsic_store_deref) {
+                        nir_deref_instr *dr = nir_src_as_deref(st->src[0]);
+                        const nir_variable *v = nullptr;
+                        bool has_ci = false;
+                        uint32_t ci = 0u;
+                        extract_deref_var_and_const_idx(dr, v, has_ci, ci);
+                        uint32_t btag = 0u;
+                        const uint32_t vp = eval_prov(st->src[1].ssa, ps, true, &btag);
+                        if (v) {
+                            if (!has_ci) ps.var_has_dyn_store.insert(v);
+                            else {
+                                uint32_t &sc = ps.slot_prov[{v, ci}];
+                                if ((sc | vp) != sc) { sc |= vp; changed = true; }
+                            }
+                            uint32_t &vc = ps.var_prov[v];
+                            if ((vc | vp) != vc) { vc |= vp; changed = true; }
+                            if ((vp & kProvBad) != 0u && btag != 0u && ps.var_bad_tag[v] == 0u) {
+                                ps.var_bad_tag[v] = btag;
+                            }
+                        } else if (dr && nir_deref_mode_is(dr, nir_var_mem_shared)) {
+                            if ((ps.raw_shared_prov | vp) != ps.raw_shared_prov) {
+                                ps.raw_shared_prov |= vp;
+                                changed = true;
+                            }
+                        }
+                    } else if (st->intrinsic == nir_intrinsic_copy_deref) {
+                        nir_deref_instr *dst_dr = nir_src_as_deref(st->src[0]);
+                        nir_deref_instr *src_dr = nir_src_as_deref(st->src[1]);
+                        const nir_variable *dv = dst_dr ? nir_deref_instr_get_variable(dst_dr) : nullptr;
+                        const nir_variable *sv = src_dr ? nir_deref_instr_get_variable(src_dr) : nullptr;
+                        if (dv) {
+                            ps.var_has_dyn_store.insert(dv);
+                            uint32_t vp = kProvBad;
+                            if (sv) {
+                                auto it = ps.var_prov.find(sv);
+                                vp = (it != ps.var_prov.end()) ? it->second : 0u;
+                            }
+                            uint32_t &vc = ps.var_prov[dv];
+                            if ((vc | vp) != vc) { vc |= vp; changed = true; }
+                        }
                     }
                 }
                 if (!changed) break;
@@ -1245,11 +1355,9 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                         }
                     }
                 }
-                uint32_t bad0 = 0u, bad1 = 0u;
-                const uint32_t p0 =
-                    eval_prov(fm->src[0].src.ssa, raw_shared_clean, &dirty_shared_vars, &temp_var_prov, &bad0);
-                const uint32_t p1 =
-                    eval_prov(fm->src[1].src.ssa, raw_shared_clean, &dirty_shared_vars, &temp_var_prov, &bad1);
+                uint32_t bad0 = 0u, bad1 = 0u, mode0 = 0u, mode1 = 0u;
+                const uint32_t p0 = eval_prov(fm->src[0].src.ssa, ps, false, &bad0, &mode0);
+                const uint32_t p1 = eval_prov(fm->src[1].src.ssa, ps, false, &bad1, &mode1);
                 bool is_dot = false;
                 if (!same_op && (p0 & kProvBad) == 0u && (p1 & kProvBad) == 0u) {
                     constexpr uint32_t kData = kProvSrc | kProvWt | kProvShared;
@@ -1267,7 +1375,8 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                 }
                 if (!is_dot) {
                     if (other_fmul_count == 0u) {
-                        fail_fmul_prov = ((same_op ? 1u : 0u) << 31u) | ((p0 & 0xffu) << 16u) | (p1 & 0xffu);
+                        fail_fmul_prov = ((same_op ? 1u : 0u) << 31u) | ((mode0 & 0xfu) << 24u) |
+                                         ((p0 & 0xffu) << 16u) | ((mode1 & 0xfu) << 8u) | (p1 & 0xffu);
                         fail_fmul_bad_ops = ((bad0 & 0xffffu) << 16u) | (bad1 & 0xffffu);
                     }
                     ++other_fmul_count;
