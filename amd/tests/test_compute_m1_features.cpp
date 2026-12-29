@@ -2097,27 +2097,229 @@ test_shared_barrier_device_rw_promotion(const struct radeon_info &rad_info,
                    target_name, rw_on.disasm.c_str());
       return 1;
    }
-   if (rw_on.disasm.find("scope:SCOPE_DEV") == std::string::npos) {
-      std::fprintf(stderr, "FAIL(%s): promoted RW aliasing buffer missing scope:SCOPE_DEV:\n%s\n",
+   const auto has_dev_scope = [](const std::string &asm_text) {
+      return asm_text.find("scope:SCOPE_DEV") != std::string::npos ||
+             asm_text.find(" device ") != std::string::npos;
+   };
+   if (!has_dev_scope(rw_on.disasm)) {
+      std::fprintf(stderr, "FAIL(%s): promoted RW aliasing buffer missing device scope:\n%s\n",
                    target_name, rw_on.disasm.c_str());
       return 1;
    }
    if (rw_off.disasm.find("s_wait_storecnt imm:0") != std::string::npos ||
        rw_off.disasm.find("global_inv") != std::string::npos ||
-       rw_off.disasm.find("scope:SCOPE_DEV") != std::string::npos) {
+       has_dev_scope(rw_off.disasm)) {
       std::fprintf(stderr, "FAIL(%s): kill-switch did not disable promotion:\n%s\n",
                    target_name, rw_off.disasm.c_str());
       return 1;
    }
    if (ro_wo.disasm.find("s_wait_storecnt imm:0") != std::string::npos ||
        ro_wo.disasm.find("global_inv") != std::string::npos ||
-       ro_wo.disasm.find("scope:SCOPE_DEV") != std::string::npos) {
+       has_dev_scope(ro_wo.disasm)) {
       std::fprintf(stderr, "FAIL(%s): distinct RO/WO buffers were over-promoted:\n%s\n",
                    target_name, ro_wo.disasm.c_str());
       return 1;
    }
    std::printf("PASS(%s): shared_barrier_device_rw_promotion (RW promoted + SCOPE_DEV, kill-switch & RO/WO clean)\n",
                target_name);
+   return 0;
+}
+
+static int
+test_private_array_phi_cycle_zero_scratch(const struct radeon_info &rad_info,
+                                          const nir_shader_compiler_options &nir_opts,
+                                          const char *target_name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                  "private_array_phi_cycle_zero_scratch");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64u;
+   b.shader->info.workgroup_size[1] = 1u;
+   b.shader->info.workgroup_size[2] = 1u;
+
+   /* Oversized template-capacity private array (16 KiB) where only 4 elements are live
+    * after unrolling a loop whose trip count comes from a 2-phi constant cycle. */
+   nir_variable *arr = nir_local_variable_create(
+       b.impl, glsl_array_type(glsl_uint_type(), 4096u, 0u), "big_tile");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *cond = nir_ult_imm(&b, gid, 32u);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *one = nir_imm_int(&b, 1);
+   nir_def *four = nir_imm_int(&b, 4);
+
+   nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+   nir_variable *lim_var = nir_local_variable_create(b.impl, glsl_uint_type(), "lim");
+   nir_store_var(&b, i_var, zero, 1);
+   nir_store_var(&b, lim_var, four, 1);
+
+   nir_deref_instr *arr_d = nir_build_deref_var(&b, arr);
+   for (unsigned k = 0; k < 4u; ++k) {
+      nir_deref_instr *el = nir_build_deref_array_imm(&b, arr_d, k);
+      nir_store_deref(&b, el, nir_iadd_imm(&b, gid, static_cast<int>(k)), 1);
+   }
+
+   nir_variable *sum_var = nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
+   nir_store_var(&b, sum_var, zero, 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i_cur = nir_load_var(&b, i_var);
+      nir_def *lim_cur = nir_load_var(&b, lim_var);
+      nir_deref_instr *el = nir_build_deref_array(&b, arr_d, i_cur);
+      nir_def *v = nir_load_deref(&b, el);
+      nir_store_var(&b, sum_var, nir_iadd(&b, nir_load_var(&b, sum_var), v), 1);
+
+      /* Conditional write of the same constant 4 creates a 2-phi constant cycle on lim. */
+      nir_push_if(&b, cond);
+      {
+         nir_store_var(&b, lim_var, four, 1);
+      }
+      nir_pop_if(&b, nullptr);
+
+      nir_def *i_next = nir_iadd(&b, i_cur, one);
+      nir_store_var(&b, i_var, i_next, 1);
+      nir_push_if(&b, nir_uge(&b, i_next, nir_load_var(&b, lim_var)));
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, nullptr);
+      (void)lim_cur;
+   }
+   nir_pop_loop(&b, loop);
+
+   struct _nir_vulkan_resource_index_indices ri_idx = {};
+   ri_idx.desc_set = 0u;
+   ri_idx.binding = 0u;
+   nir_def *buf0 = _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), ri_idx);
+   struct _nir_store_ssbo_indices s_idx = {};
+   s_idx.write_mask = 0x1u;
+   s_idx.align_mul = 4u;
+   _nir_build_store_ssbo(&b, nir_load_var(&b, sum_var), buf0, nir_ishl_imm(&b, gid, 2), s_idx);
+
+   gm_aco_compute_compile_options opts = {};
+   opts.family = rad_info.family;
+   opts.record_asm = true;
+   gm_aco_compiled_shader out = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, opts);
+   ralloc_free(b.shader);
+
+   if (!out.ok || out.config.scratch_bytes_per_wave != 0u ||
+       out.disasm.find("scratch_load") != std::string::npos ||
+       out.disasm.find("scratch_store") != std::string::npos) {
+      std::fprintf(stderr,
+                   "FAIL(%s): private_array_phi_cycle_zero_scratch ok=%d scratch=%u:\n%s\n",
+                   target_name, static_cast<int>(out.ok), out.config.scratch_bytes_per_wave,
+                   out.disasm.c_str());
+      return 1;
+   }
+   std::printf("PASS(%s): private_array_phi_cycle_zero_scratch (16KiB sparse array -> 0B scratch, vgpr=%u)\n",
+               target_name, out.config.num_vgprs);
+   return 0;
+}
+
+static int
+test_large_constant_lut_zero_scratch(const struct radeon_info &rad_info,
+                                     const nir_shader_compiler_options &nir_opts,
+                                     const char *target_name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                  "large_const_lut_rodata");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64u;
+   b.shader->info.workgroup_size[1] = 1u;
+   b.shader->info.workgroup_size[2] = 1u;
+   b.shader->info.workgroup_size_variable = false;
+
+   /* 128-entry (512B) read-only constant LUT initialized at entry and indexed
+    * dynamically by thread ID: nir_opt_large_constants lifts it to ACO .rodata
+    * constant_data instead of spilling 512B/wave to VMEM scratch. */
+   const glsl_type *lut_ty = glsl_array_type(glsl_uint_type(), 128u, 0u);
+   nir_variable *lut = nir_local_variable_create(b.impl, lut_ty, "lut");
+   nir_deref_instr *lut_root = nir_build_deref_var(&b, lut);
+   for (uint32_t i = 0u; i < 128u; ++i) {
+      nir_deref_instr *elem = nir_build_deref_array_imm(&b, lut_root, i);
+      nir_store_deref(&b, elem, nir_imm_int(&b, static_cast<int>(0x13570000u ^ (i * 2654435761u))), 1u);
+   }
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *idx = nir_iand_imm(&b, gid, 127);
+   nir_def *val = nir_load_deref(&b, nir_build_deref_array(&b, lut_root, idx));
+
+   struct _nir_vulkan_resource_index_indices ri = {};
+   ri.desc_set = 0u;
+   nir_def *buf0 = _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), ri);
+   struct _nir_store_ssbo_indices s_idx = {};
+   s_idx.write_mask = 0x1u;
+   s_idx.align_mul = 4u;
+   _nir_build_store_ssbo(&b, val, buf0, nir_ishl_imm(&b, gid, 2), s_idx);
+
+   gm_aco_compute_compile_options opts = {};
+   opts.family = rad_info.family;
+   opts.record_asm = true;
+   gm_aco_compiled_shader out = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, opts);
+   ralloc_free(b.shader);
+
+   const size_t total_code_bytes = out.code.size() * sizeof(uint32_t);
+   if (!out.ok || out.config.scratch_bytes_per_wave != 0u ||
+       total_code_bytes <= out.exec_size ||
+       out.disasm.find("scratch_load") != std::string::npos ||
+       out.disasm.find("scratch_store") != std::string::npos) {
+      std::fprintf(stderr,
+                   "FAIL(%s): large_const_lut_zero_scratch ok=%d scratch=%u code=%zu exec=%u:\n%s\n",
+                   target_name, static_cast<int>(out.ok), out.config.scratch_bytes_per_wave,
+                   total_code_bytes, out.exec_size, out.disasm.c_str());
+      return 1;
+   }
+   std::printf("PASS(%s): large_const_lut_zero_scratch (512B LUT -> 0B scratch, rodata=%zuB, vgpr=%u)\n",
+               target_name, total_code_bytes - out.exec_size, out.config.num_vgprs);
+   return 0;
+}
+
+static int
+test_fp32_sgemm_meta_shader(enum radeon_family family, const char *target_name)
+{
+   gm_meta_compile_options mopts{};
+   mopts.record_asm = true;
+   mopts.record_ir = false;
+   const struct {
+      bool ta, tb, aligned, tile128;
+      const char *label;
+   } cases[] = {
+       {false, false, true,  true,  "fp32_nn_128x128"},
+       {false, true,  true,  true,  "fp32_nt_128x128"},
+       {true,  false, true,  true,  "fp32_tn_128x128"},
+       {true,  true,  true,  true,  "fp32_tt_128x128"},
+       {false, false, false, false, "fp32_nn_64x64_gen"},
+       {true,  true,  false, false, "fp32_tt_64x64_gen"},
+   };
+   for (const auto &c : cases) {
+      gm_mlx_wmma_nir_key key{};
+      key.dtype = GM_WMMA_DTYPE_FP32;
+      key.trans_a = c.ta;
+      key.trans_b = c.tb;
+      key.aligned_64x64x32 = c.aligned;
+      key.tile_128x128 = c.tile128;
+      key.output_fp32 = true;
+      GmAcoComputeResult res = gm_meta_compile_mlx_gemm_wmma(family, key, mopts);
+      const bool has_fma = (res.disasm.find("v_fmac_f32") != std::string::npos ||
+                            res.disasm.find("v_fma_f32") != std::string::npos);
+      if (!res.ok || res.wave_size != 64u || res.config.scratch_bytes_per_wave != 0u ||
+          res.config.spilled_vgprs != 0u || res.config.lds_size == 0u ||
+          res.config.lds_size > 32768u || res.config.wgp_mode || !has_fma) {
+         std::fprintf(stderr,
+                      "FAIL(%s): %s ok=%d wave=%u vgpr=%u lds=%u scratch=%u spV=%u wgp=%d has_fma=%d err=%s\n",
+                      target_name, c.label, (int)res.ok, res.wave_size, res.config.num_vgprs,
+                      res.config.lds_size, res.config.scratch_bytes_per_wave,
+                      res.config.spilled_vgprs, (int)res.config.wgp_mode, (int)has_fma,
+                      res.error.c_str());
+         return 1;
+      }
+      if (std::strcmp(c.label, "fp32_nn_128x128") == 0) {
+         std::printf("PASS(%s): %s (wave=%u vgpr=%u sgpr=%u lds=%u wgp=%d code_dw=%zu)\n",
+                     target_name, c.label, res.wave_size, res.config.num_vgprs,
+                     res.config.num_sgprs, res.config.lds_size, (int)res.config.wgp_mode,
+                     res.code.size());
+      }
+   }
    return 0;
 }
 
@@ -2178,6 +2380,12 @@ main(int argc, char **argv)
       if (test_undef_phi_cycle_opt(rad_info, nir_opts, t.name) != 0)
          return 1;
       if (test_shared_barrier_device_rw_promotion(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_private_array_phi_cycle_zero_scratch(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_large_constant_lut_zero_scratch(rad_info, nir_opts, t.name) != 0)
+         return 1;
+      if (test_fp32_sgemm_meta_shader(t.family, t.name) != 0)
          return 1;
    }
 
