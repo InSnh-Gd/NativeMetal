@@ -767,6 +767,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         const char *reject_reason = "unknown";
         uint32_t reject_a = 0u, reject_b = 0u;
         uint32_t ext_mask = 0u, fconst_flags = 0u, fmul_count = 0u, fma_count = 0u;
+        std::vector<const nir_alu_instr *> fmul_instrs;
         uint8_t tile_n_shift = 0u;
         std::unordered_set<const nir_def *> wg_vec_defs;
         std::unordered_set<const nir_def *> wg_y_defs;
@@ -820,14 +821,19 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                     if (slot == 23u && !has_buf23) { bad_b23 = true; break; }
                                     uint64_t off = 0u;
                                     const uint32_t bs = intr->def.bit_size;
-                                    if (!eval_const_u64(intr->src[1].ssa, off) ||
-                                        (off & 3u) != 0u || (bs != 32u && bs != 64u) ||
-                                        intr->def.num_components * (bs / 32u) > 4u) {
-                                        if (slot == 26u) { bad_b26 = true; reject_a = static_cast<uint32_t>(off); }
-                                        else { bad_b23 = true; reject_b = static_cast<uint32_t>(off); }
+                                    const uint32_t nc = intr->def.num_components;
+                                    const bool is_const_off = eval_const_u64(intr->src[1].ssa, off);
+                                    const bool is_narrow_word = (bs == 8u || bs == 16u) && nc == 1u;
+                                    const bool is_wide_words = (bs == 32u || bs == 64u) && (nc * (bs / 32u) <= 4u);
+                                    if (!is_const_off || (off & 3u) != 0u || (!is_narrow_word && !is_wide_words)) {
+                                        const uint32_t diag = ((is_const_off ? 0u : 1u) << 24u) |
+                                                              ((bs & 0xffu) << 16u) | ((nc & 0xfu) << 12u) |
+                                                              static_cast<uint32_t>(off & 0xfffu);
+                                        if (slot == 26u) { bad_b26 = true; reject_a = diag; }
+                                        else { bad_b23 = true; reject_b = diag; }
                                         break;
                                     }
-                                    const uint32_t nwords = intr->def.num_components * (bs / 32u);
+                                    const uint32_t nwords = is_narrow_word ? 1u : (nc * (bs / 32u));
                                     for (uint32_t c = 0u; c < nwords; ++c) {
                                         const uint64_t woff = off + static_cast<uint64_t>(c) * 4u;
                                         if (slot == 26u) {
@@ -970,6 +976,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             break;
                         case nir_op_fmul:
                             ++fmul_count;
+                            fmul_instrs.push_back(alu);
                             break;
                         case nir_op_ffma:
                         case nir_op_ffma_weak:
@@ -1020,58 +1027,222 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         const bool reads_kh     = (b26_mask & kB26_44) != 0u;
         const bool reads_pad    = (b26_mask & kB26_64) != 0u;
         const bool reads_stride = (b26_mask & kB26_52) != 0u;
+        constexpr uint32_t kKxKCore = kB26_24 | kB26_40 | kB26_48;
+        const bool has_kxk_core = (b26_mask & kKxKCore) == kKxKCore;
         uint8_t conv_kind = 0u;
-        if (!reads_kh && !reads_pad && !reads_stride) {
+        if (!reads_kh && !reads_pad && !reads_stride && (b26_mask & (kB26_40 | kB26_48)) == 0u) {
             conv_kind = 1u; /* 1x1 */
-        } else if (reads_kh && reads_pad && !reads_stride &&
-                   (b26_mask & (kB26_24 | kB26_40 | kB26_48)) == (kB26_24 | kB26_40 | kB26_48)) {
-            conv_kind = 2u; /* KxK stride 1 */
-        } else if (reads_kh && reads_pad && reads_stride &&
-                   (b26_mask & (kB26_24 | kB26_40 | kB26_48)) == (kB26_24 | kB26_40 | kB26_48)) {
+        } else if (reads_pad && !reads_stride && has_kxk_core) {
+            conv_kind = 2u; /* KxK stride 1 (kh at +44 may be constant-folded/unrolled) */
+        } else if (reads_pad && reads_stride && has_kxk_core) {
             conv_kind = 3u; /* KxK strided */
         } else {
             log_prover("REJECT", "conv_kind_unknown", b26_mask);
             return;
         }
 
+        // Classify fmul instructions via backward SSA provenance to distinguish unrolled
+        // Conv2D dot-product multiplies (src * wt) from unsupported epilogue multiplies
+        // (e.g. acc * bias, acc * res, x * x, or constant scaling).
+        enum : uint32_t {
+            kProvSrc    = 1u << 0,
+            kProvWt     = 1u << 1,
+            kProvZero   = 1u << 2,
+            kProvShared = 1u << 3,
+            kProvBad    = 1u << 4,
+        };
+        auto eval_prov = [&](nir_def *root, bool allow_shared) -> uint32_t {
+            std::unordered_map<const nir_def *, uint32_t> memo;
+            std::unordered_set<const nir_def *> visiting;
+            auto rec = [&](auto &self, nir_def *d, int depth) -> uint32_t {
+                if (!d || depth > 24) return kProvBad;
+                auto it = memo.find(d);
+                if (it != memo.end()) return it->second;
+                if (visiting.count(d)) return 0u;
+                nir_instr *ins = nir_def_instr(d);
+                if (!ins) return kProvBad;
+                uint32_t res = kProvBad;
+                if (ins->type == nir_instr_type_load_const) {
+                    auto *lc = nir_instr_as_load_const(ins);
+                    bool all_zero = (lc->def.bit_size == 32u);
+                    for (unsigned c = 0u; c < lc->def.num_components && all_zero; ++c) {
+                        const uint32_t u = lc->value[c].u32;
+                        if (u != 0x00000000u && u != 0x80000000u) all_zero = false;
+                    }
+                    res = all_zero ? kProvZero : kProvBad;
+                } else if (ins->type == nir_instr_type_intrinsic) {
+                    auto *intr = nir_instr_as_intrinsic(ins);
+                    switch (intr->intrinsic) {
+                        case nir_intrinsic_load_ssbo:
+                        case nir_intrinsic_load_ubo: {
+                            uint32_t s = UINT32_MAX;
+                            if (resolve_res_slot(intr->src[0].ssa, s)) {
+                                if (s == 29u) res = kProvSrc;
+                                else if (s == 28u) res = kProvWt;
+                            }
+                            break;
+                        }
+                        case nir_intrinsic_load_global: {
+                            uint32_t s = UINT32_MAX;
+                            if (resolve_global_slot(intr->src[0].ssa, s)) {
+                                if (s == 29u) res = kProvSrc;
+                                else if (s == 28u) res = kProvWt;
+                            }
+                            break;
+                        }
+                        case nir_intrinsic_load_shared:
+                            res = allow_shared ? kProvShared : kProvBad;
+                            break;
+                        case nir_intrinsic_load_deref: {
+                            nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
+                            if (dr && nir_deref_mode_is(dr, nir_var_mem_shared)) {
+                                res = allow_shared ? kProvShared : kProvBad;
+                            }
+                            break;
+                        }
+                        case nir_intrinsic_read_invocation:
+                        case nir_intrinsic_read_first_invocation:
+                        case nir_intrinsic_shuffle:
+                        case nir_intrinsic_shuffle_xor:
+                        case nir_intrinsic_shuffle_up:
+                        case nir_intrinsic_shuffle_down:
+                        case nir_intrinsic_quad_broadcast:
+                        case nir_intrinsic_quad_swap_horizontal:
+                        case nir_intrinsic_quad_swap_vertical:
+                        case nir_intrinsic_quad_swap_diagonal:
+                            visiting.insert(d);
+                            res = self(self, intr->src[0].ssa, depth + 1);
+                            visiting.erase(d);
+                            break;
+                        default:
+                            res = kProvBad;
+                            break;
+                    }
+                } else if (ins->type == nir_instr_type_phi) {
+                    auto *phi = nir_instr_as_phi(ins);
+                    visiting.insert(d);
+                    res = 0u;
+                    nir_foreach_phi_src (psrc, phi) {
+                        res |= self(self, psrc->src.ssa, depth + 1);
+                    }
+                    visiting.erase(d);
+                    if (res == 0u) res = kProvBad;
+                } else if (ins->type == nir_instr_type_alu) {
+                    auto *a = nir_instr_as_alu(ins);
+                    visiting.insert(d);
+                    if (a->op == nir_op_mov || a->op == nir_op_vec2 || a->op == nir_op_vec3 ||
+                        a->op == nir_op_vec4 || a->op == nir_op_vec8 || a->op == nir_op_vec16) {
+                        res = 0u;
+                        const unsigned nsrc = nir_op_infos[a->op].num_inputs;
+                        for (unsigned i = 0u; i < nsrc; ++i) {
+                            res |= self(self, a->src[i].src.ssa, depth + 1);
+                        }
+                        if (res == 0u) res = kProvBad;
+                    } else if (a->op == nir_op_bcsel) {
+                        res = self(self, a->src[1].src.ssa, depth + 1) |
+                              self(self, a->src[2].src.ssa, depth + 1);
+                        if (res == 0u) res = kProvBad;
+                    } else {
+                        res = kProvBad;
+                    }
+                    visiting.erase(d);
+                }
+                memo[d] = res;
+                return res;
+            };
+            return rec(rec, root, 0);
+        };
+
+        uint32_t other_fmul_count = fmul_count;
+        if (fmul_count > 1u) {
+            bool shared_clean = true;
+            nir_foreach_function_impl (impl, b_.shader) {
+                nir_foreach_block (block, impl) {
+                    nir_foreach_instr (instr, block) {
+                        if (instr->type != nir_instr_type_intrinsic) continue;
+                        auto *intr = nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic == nir_intrinsic_store_shared) {
+                            if ((eval_prov(intr->src[0].ssa, false) & kProvBad) != 0u) {
+                                shared_clean = false;
+                            }
+                        } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+                            nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
+                            if (dr && nir_deref_mode_is(dr, nir_var_mem_shared) &&
+                                (eval_prov(intr->src[1].ssa, false) & kProvBad) != 0u) {
+                                shared_clean = false;
+                            }
+                        }
+                    }
+                }
+            }
+            other_fmul_count = 0u;
+            for (const nir_alu_instr *fm : fmul_instrs) {
+                const bool same_scalar =
+                    (fm->src[0].src.ssa == fm->src[1].src.ssa &&
+                     fm->src[0].swizzle[0] == fm->src[1].swizzle[0]);
+                const uint32_t p0 = eval_prov(fm->src[0].src.ssa, shared_clean);
+                const uint32_t p1 = eval_prov(fm->src[1].src.ssa, shared_clean);
+                bool is_dot = false;
+                if (!same_scalar && (p0 & kProvBad) == 0u && (p1 & kProvBad) == 0u) {
+                    constexpr uint32_t kData = kProvSrc | kProvWt | kProvShared;
+                    if ((p0 & kData) != 0u && (p1 & kData) != 0u) {
+                        if (((p0 | p1) & kProvShared) != 0u) {
+                            is_dot = true;
+                        } else {
+                            const bool s0_w1 = (p0 & kProvSrc) && !(p0 & kProvWt) &&
+                                               (p1 & kProvWt) && !(p1 & kProvSrc);
+                            const bool w0_s1 = (p0 & kProvWt) && !(p0 & kProvSrc) &&
+                                               (p1 & kProvSrc) && !(p1 & kProvWt);
+                            is_dot = s0_w1 || w0_s1;
+                        }
+                    }
+                }
+                if (!is_dot) ++other_fmul_count;
+            }
+        }
+        const bool fmul_ok_basic = (fmul_count <= 1u || other_fmul_count == 0u);
+        const bool fmul_ok_tanh  = (fmul_count <= 4u || (other_fmul_count <= 2u && fmul_count <= 16u));
+
         // 4. Verify buf23 offsets and classify epilogue 0..6 (fail-closed).
         uint8_t epilogue = 0u;
+        const uint32_t epi_diag = (fconst_flags << 16u) | ((other_fmul_count & 0xffu) << 8u) |
+                                  (fmul_count & 0xffu);
         if (sig_kind == 1) {
             if ((b26_mask & kB26_12) == 0u || b23_mask != 0u) {
                 log_prover("REJECT", "sig_a_b26_b23", b26_mask, b23_mask);
                 return;
             }
-            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 1u) {
-                log_prover("REJECT", "sig_a_epilogue", ext_mask, fmul_count);
+            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || !fmul_ok_basic) {
+                log_prover("REJECT", "sig_a_epilogue", ext_mask, epi_diag);
                 return;
             }
             epilogue = 0u;
         } else if (sig_kind == 2) {
             constexpr uint32_t kReq23 = kB23_192 | kB23_272 | kB23_276 | kB23_280;
             if (b23_mask != kReq23) { log_prover("REJECT", "sig_b_b23", b23_mask, kReq23); return; }
-            if (ext_mask == 0u && (fconst_flags & ~(1u << 0)) == 0u && fmul_count <= 1u) {
+            if (ext_mask == 0u && (fconst_flags & ~(1u << 0)) == 0u && fmul_ok_basic) {
                 epilogue = 1u;
-            } else if (ext_mask == kExtRelu && (fconst_flags & ~(1u << 0)) == 0u && fmul_count <= 1u) {
+            } else if (ext_mask == kExtRelu && (fconst_flags & ~(1u << 0)) == 0u && fmul_ok_basic) {
                 epilogue = 2u;
             } else if (ext_mask == kExtClamp &&
                        (fconst_flags & ~((1u << 0) | (1u << 1))) == 0u &&
-                       (fconst_flags & (1u << 1)) != 0u && fmul_count <= 1u) {
+                       (fconst_flags & (1u << 1)) != 0u && fmul_ok_basic) {
                 epilogue = 3u;
             } else if (ext_mask == (kExtMin | kExtTanh) &&
                        (fconst_flags & ~((1u << 0) | (1u << 2) | (1u << 3))) == 0u &&
                        (fconst_flags & ((1u << 2) | (1u << 3))) == ((1u << 2) | (1u << 3)) &&
-                       fmul_count <= 4u) {
+                       fmul_ok_tanh) {
                 epilogue = 6u;
             } else {
-                log_prover("REJECT", "sig_b_epilogue", ext_mask, (fconst_flags << 8u) | (fmul_count & 0xffu));
+                log_prover("REJECT", "sig_b_epilogue", ext_mask, epi_diag);
                 return;
             }
         } else if (sig_kind == 3) {
             constexpr uint32_t kReq23 = kB23_192 | kB23_272 | kB23_276 | kB23_280 |
                                         kB23_352 | kB23_356 | kB23_360;
             if (b23_mask != kReq23) { log_prover("REJECT", "sig_c_b23", b23_mask, kReq23); return; }
-            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 1u) {
-                log_prover("REJECT", "sig_c_epilogue", ext_mask, fmul_count);
+            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || !fmul_ok_basic) {
+                log_prover("REJECT", "sig_c_epilogue", ext_mask, epi_diag);
                 return;
             }
             epilogue = 4u;
@@ -1079,8 +1250,8 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             constexpr uint32_t kReq23 = kB23_32 | kB23_36 | kB23_40 |
                                         kB23_192 | kB23_272 | kB23_276 | kB23_280;
             if (b23_mask != kReq23) { log_prover("REJECT", "sig_d_b23", b23_mask, kReq23); return; }
-            if (ext_mask != kExtRelu || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 1u) {
-                log_prover("REJECT", "sig_d_epilogue", ext_mask, fmul_count);
+            if (ext_mask != kExtRelu || (fconst_flags & ~(1u << 0)) != 0u || !fmul_ok_basic) {
+                log_prover("REJECT", "sig_d_epilogue", ext_mask, epi_diag);
                 return;
             }
             epilogue = 5u;

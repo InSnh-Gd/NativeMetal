@@ -1672,20 +1672,6 @@ gm_meta_build_mps_conv2d_wmma_nir(const nir_shader_compiler_options *nir_opts,
    return s;
 }
 
-static nir_def *
-mps_f32_to_bf16_rne(nir_builder &b, nir_def *v)
-{
-   /* Exact IEEE-754 round-to-nearest-even f32 -> bf16 (preserving quiet NaN). */
-   nir_def *raw_upper = nir_ushr_imm(&b, v, 16u);
-   nir_def *lsb = nir_iand_imm(&b, raw_upper, 1);
-   nir_def *rounded = nir_iadd(&b, nir_iadd_imm(&b, v, 0x7FFF), lsb);
-   nir_def *hi_u16 = nir_u2u16(&b, nir_ushr_imm(&b, rounded, 16u));
-   nir_def *abs_u = nir_iand_imm(&b, v, 0x7FFFFFFF);
-   nir_def *is_nan = nir_ugt_imm(&b, abs_u, 0x7F800000);
-   nir_def *nan_u16 = nir_ior_imm(&b, nir_u2u16(&b, raw_upper), 0x0040);
-   return nir_bcsel(&b, is_nan, nan_u16, hi_u16);
-}
-
 nir_shader *
 gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_opts,
                                        const gm_mps_nhwc_conv2d_wmma_key &key)
@@ -1693,16 +1679,17 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
    if (!nir_opts || key.conv_path > 2u || key.epilogue > 6u)
       return nullptr;
 
-   constexpr uint32_t kLdsAStride = 24u; /* 16 + 8 bf16 pad (48 B/row) */
-   constexpr uint32_t kLdsBStride = 72u; /* 64 + 8 bf16 pad (144 B/row) */
+   constexpr uint32_t kLdsAStride = 24u; /* 16 + 8 bf16 pad (48 B/row, 8 B aligned) */
+   constexpr uint32_t kLdsBStride = 72u; /* 64 + 8 bf16 pad (144 B/row, 8 B aligned) */
    constexpr uint32_t kShAHiOff = 0u;
    constexpr uint32_t kShABytes = 64u * kLdsAStride * 2u; /* 3072 B */
    constexpr uint32_t kShBHiOff = kShAHiOff + kShABytes;  /* 3072 B */
    constexpr uint32_t kShBBytes = 16u * kLdsBStride * 2u; /* 2304 B */
    constexpr uint32_t kShALoOff = kShBHiOff + kShBBytes;  /* 5376 B */
    constexpr uint32_t kShBLoOff = kShALoOff + kShABytes;  /* 8448 B */
-   const uint32_t shOut_off = key.split_bf16 ? (kShBLoOff + kShBBytes) : (kShBHiOff + kShBBytes);
-   const uint32_t total_lds = shOut_off + 4u * 256u * 4u; /* 9472 B (1-pass) or 14848 B (split) */
+   /* Epilogue shOut (4 waves x 256 f32 = 4096 B) aliases shA/shB at offset 0 after the
+    * K-loop's final workgroup barrier, cutting LDS from 14848/9472 B to 10752/5376 B. */
+   const uint32_t total_lds = key.split_bf16 ? (kShBLoOff + kShBBytes) : (kShBHiOff + kShBBytes);
 
    char shader_name[64];
    std::snprintf(shader_name, sizeof(shader_name), "gm_meta_mps_nhwc_conv2d_%s_p%u_e%u",
@@ -1806,28 +1793,26 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
        key.split_bf16 ? nir_local_variable_create(b.impl, glsl_cmat_type(&db_desc), "bl1") : nullptr,
    };
 
-   auto store_a = [&](nir_def *el_idx, nir_def *v) {
-      nir_def *hi = mps_f32_to_bf16_rne(b, v);
-      nir_def *byte_off = nir_ishl_imm(&b, el_idx, 1u);
-      nir_store_shared(&b, hi, byte_off, .write_mask = 1, .align_mul = 2);
-      if (key.split_bf16) {
-         nir_def *hi_f32 = nir_ishl_imm(&b, nir_u2u32(&b, hi), 16u);
-         nir_def *lo = mps_f32_to_bf16_rne(b, nir_fsub(&b, v, hi_f32));
-         nir_store_shared(&b, lo, nir_iadd_imm(&b, byte_off, static_cast<int>(kShALoOff)),
-                          .write_mask = 1, .align_mul = 2);
-      }
+   /* Branchless RNE f32x4 -> packed bf16x4 (uvec2) + 64-bit ds_store_b64 (0 v_cmp, 0 depctr). */
+   auto rne_f32x4_to_bf16_u2 = [&](nir_def *v4, nir_def **out_hi_f32) -> nir_def * {
+      nir_def *lsb = nir_iand_imm(&b, nir_ushr_imm(&b, v4, 16u), 1);
+      nir_def *rnd = nir_iadd(&b, nir_iadd_imm(&b, v4, 0x7FFF), lsb);
+      if (out_hi_f32)
+         *out_hi_f32 = nir_iand_imm(&b, rnd, static_cast<int>(0xFFFF0000u));
+      nir_def *hi16 = nir_u2u16(&b, nir_ushr_imm(&b, rnd, 16u));
+      nir_def *p0 = nir_pack_32_2x16_split(&b, nir_channel(&b, hi16, 0), nir_channel(&b, hi16, 1));
+      nir_def *p1 = nir_pack_32_2x16_split(&b, nir_channel(&b, hi16, 2), nir_channel(&b, hi16, 3));
+      return nir_vec2(&b, p0, p1);
    };
-
-   auto store_b = [&](nir_def *el_idx, nir_def *v) {
-      nir_def *hi = mps_f32_to_bf16_rne(b, v);
-      nir_def *byte_off = nir_ishl_imm(&b, el_idx, 1u);
-      nir_store_shared(&b, hi, nir_iadd_imm(&b, byte_off, static_cast<int>(kShBHiOff)),
-                       .write_mask = 1, .align_mul = 2);
+   auto store_vec4_lds = [&](nir_def *byte_off, uint32_t hi_base, uint32_t lo_base, nir_def *v4) {
+      nir_def *hi_f32 = nullptr;
+      nir_def *hi_u2 = rne_f32x4_to_bf16_u2(v4, key.split_bf16 ? &hi_f32 : nullptr);
+      nir_def *hi_off = hi_base ? nir_iadd_imm(&b, byte_off, static_cast<int>(hi_base)) : byte_off;
+      nir_store_shared(&b, hi_u2, hi_off, .write_mask = 0x3, .align_mul = 8);
       if (key.split_bf16) {
-         nir_def *hi_f32 = nir_ishl_imm(&b, nir_u2u32(&b, hi), 16u);
-         nir_def *lo = mps_f32_to_bf16_rne(b, nir_fsub(&b, v, hi_f32));
-         nir_store_shared(&b, lo, nir_iadd_imm(&b, byte_off, static_cast<int>(kShBLoOff)),
-                          .write_mask = 1, .align_mul = 2);
+         nir_def *lo_u2 = rne_f32x4_to_bf16_u2(nir_fsub(&b, v4, hi_f32), nullptr);
+         nir_store_shared(&b, lo_u2, nir_iadd_imm(&b, byte_off, static_cast<int>(lo_base)),
+                          .write_mask = 0x3, .align_mul = 8);
       }
    };
 
@@ -1839,6 +1824,30 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       nir_def *zv = nir_imm_float(&b, 0.0f);
       nir_pop_if(&b, lif);
       return nir_if_phi(&b, lv, zv);
+   };
+
+   auto load_f32x4_clamped = [&](nir_def *row_ok, nir_def *col_base, nir_def *col_lim,
+                                 nir_def *buf, nir_def *el_base) -> nir_def * {
+      nir_def *full_ok = nir_iand(&b, row_ok, nir_ult(&b, nir_iadd_imm(&b, col_base, 3), col_lim));
+      nir_if *fif = nir_push_if(&b, full_ok);
+      nir_def *v_fast = nir_load_ssbo(&b, 4, 32, buf, nir_ishl_imm(&b, el_base, 2u),
+                                      .access = ro_acc, .align_mul = 4);
+      nir_push_else(&b, fif);
+      nir_if *pif = nir_push_if(&b, nir_iand(&b, row_ok, nir_ult(&b, col_base, col_lim)));
+      nir_def *c0 = nir_load_ssbo(&b, 1, 32, buf, nir_ishl_imm(&b, el_base, 2u),
+                                  .access = ro_acc, .align_mul = 4);
+      nir_def *c1 = load_f32_or_zero(nir_ult(&b, nir_iadd_imm(&b, col_base, 1), col_lim), buf,
+                                     nir_iadd_imm(&b, el_base, 1));
+      nir_def *c2 = load_f32_or_zero(nir_ult(&b, nir_iadd_imm(&b, col_base, 2), col_lim), buf,
+                                     nir_iadd_imm(&b, el_base, 2));
+      nir_def *c3 = nir_imm_float(&b, 0.0f);
+      nir_def *v_part = nir_vec4(&b, c0, c1, c2, c3);
+      nir_push_else(&b, pif);
+      nir_def *v_zero = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      nir_pop_if(&b, pif);
+      nir_def *v_slow = nir_if_phi(&b, v_part, v_zero);
+      nir_pop_if(&b, fif);
+      return nir_if_phi(&b, v_fast, v_slow);
    };
 
    nir_def *sg_a_off0 = nir_imul_imm(&b, sg_m, static_cast<int>(kLdsAStride * 2u));
@@ -1888,7 +1897,7 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       meta_emit_wg_shared_barrier(b);
    };
 
-   /* Cooperative load coordinates for A (64x16) and B (16x64). */
+   /* Cooperative load coordinates for A (64x16) and B (16x64), 4 consecutive elements/thread. */
    nir_def *am_r0 = nir_ushr_imm(&b, tid, 2u);                      /* 0..31 */
    nir_def *am_r1 = nir_iadd_imm(&b, am_r0, 32);                    /* 32..63 */
    nir_def *ak_c = nir_ishl_imm(&b, nir_iand_imm(&b, tid, 3u), 2u); /* 0, 4, 8, 12 */
@@ -1897,21 +1906,24 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
    nir_def *bk_r1 = nir_iadd_imm(&b, bk_r0, 8);                      /* 8..15 */
    nir_def *bn_c = nir_ishl_imm(&b, nir_iand_imm(&b, tid, 15u), 2u); /* 0, 4, ..., 60 */
 
-   nir_def *a_dst0 = nir_iadd(&b, nir_imul_imm(&b, am_r0, static_cast<int>(kLdsAStride)), ak_c);
-   nir_def *a_dst1 = nir_iadd(&b, nir_imul_imm(&b, am_r1, static_cast<int>(kLdsAStride)), ak_c);
-   nir_def *b_dst0 = nir_iadd(&b, nir_imul_imm(&b, bk_r0, static_cast<int>(kLdsBStride)), bn_c);
-   nir_def *b_dst1 = nir_iadd(&b, nir_imul_imm(&b, bk_r1, static_cast<int>(kLdsBStride)), bn_c);
+   nir_def *a_dst0_byte = nir_ishl_imm(&b, nir_iadd(&b, nir_imul_imm(&b, am_r0, static_cast<int>(kLdsAStride)), ak_c), 1u);
+   nir_def *a_dst1_byte = nir_ishl_imm(&b, nir_iadd(&b, nir_imul_imm(&b, am_r1, static_cast<int>(kLdsAStride)), ak_c), 1u);
+   nir_def *b_dst0_byte = nir_ishl_imm(&b, nir_iadd(&b, nir_imul_imm(&b, bk_r0, static_cast<int>(kLdsBStride)), bn_c), 1u);
+   nir_def *b_dst1_byte = nir_ishl_imm(&b, nir_iadd(&b, nir_imul_imm(&b, bk_r1, static_cast<int>(kLdsBStride)), bn_c), 1u);
 
    nir_def *m0 = nir_iadd(&b, wg_m, am_r0);
    nir_def *m1 = nir_iadd(&b, wg_m, am_r1);
    nir_def *m0_ok = nir_ult(&b, m0, m_total);
    nir_def *m1_ok = nir_ult(&b, m1, m_total);
    nir_def *wg_n_bn = nir_iadd(&b, wg_n, bn_c);
+   nir_def *wg_full_m = nir_ult(&b, nir_iadd_imm(&b, wg_m, 63), m_total);
+   nir_def *wg_full_n = nir_ult(&b, nir_iadd_imm(&b, wg_n, 63), oc);
 
    if (key.conv_path == 0u) {
       /* Fast path 0: 1x1 convolution (pure NHWC GEMM). */
       nir_def *src_row0 = nir_iadd(&b, src_base_el, nir_imul(&b, m0, src_stride_x));
       nir_def *src_row1 = nir_iadd(&b, src_base_el, nir_imul(&b, m1, src_stride_x));
+      nir_def *wg_full_mn = nir_iand(&b, wg_full_m, wg_full_n);
 
       nir_variable *k0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "k0");
       nir_store_var(&b, k0_var, nir_imm_int(&b, 0), 1);
@@ -1921,28 +1933,40 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, k_done);
 
-      for (uint32_t j = 0u; j < 4u; ++j) {
-         nir_def *kk = nir_iadd_imm(&b, nir_iadd(&b, k0, ak_c), static_cast<int>(j));
-         nir_def *kk_ok = nir_ult(&b, kk, ic);
-         nir_def *v0 = load_f32_or_zero(nir_iand(&b, m0_ok, kk_ok), srcBuf, nir_iadd(&b, src_row0, kk));
-         nir_def *v1 = load_f32_or_zero(nir_iand(&b, m1_ok, kk_ok), srcBuf, nir_iadd(&b, src_row1, kk));
-         store_a(nir_iadd_imm(&b, a_dst0, static_cast<int>(j)), v0);
-         store_a(nir_iadd_imm(&b, a_dst1, static_cast<int>(j)), v1);
-      }
-
+      nir_def *k_a = nir_iadd(&b, k0, ak_c);
       nir_def *k_b0 = nir_iadd(&b, k0, bk_r0);
       nir_def *k_b1 = nir_iadd(&b, k0, bk_r1);
-      nir_def *kb0_ok = nir_ult(&b, k_b0, ic);
-      nir_def *kb1_ok = nir_ult(&b, k_b1, ic);
       nir_def *wt_row0 = nir_iadd(&b, nir_iadd(&b, wt_base_el, nir_imul(&b, k_b0, wt_stride_ic)), wg_n_bn);
       nir_def *wt_row1 = nir_iadd(&b, nir_iadd(&b, wt_base_el, nir_imul(&b, k_b1, wt_stride_ic)), wg_n_bn);
-      for (uint32_t j = 0u; j < 4u; ++j) {
-         nir_def *n_ok = nir_ult(&b, nir_iadd_imm(&b, wg_n_bn, static_cast<int>(j)), oc);
-         nir_def *w0 = load_f32_or_zero(nir_iand(&b, n_ok, kb0_ok), wtBuf, nir_iadd_imm(&b, wt_row0, static_cast<int>(j)));
-         nir_def *w1 = load_f32_or_zero(nir_iand(&b, n_ok, kb1_ok), wtBuf, nir_iadd_imm(&b, wt_row1, static_cast<int>(j)));
-         store_b(nir_iadd_imm(&b, b_dst0, static_cast<int>(j)), w0);
-         store_b(nir_iadd_imm(&b, b_dst1, static_cast<int>(j)), w1);
+
+      nir_if *fast_tile = nir_push_if(&b, nir_iand(&b, wg_full_mn, nir_ult(&b, nir_iadd_imm(&b, k0, 15), ic)));
+      {
+         /* Uniform interior K-tile: issue all 4 global_load_dwordx4 overlapped with zero waits. */
+         nir_def *v0 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, src_row0, k_a), 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         nir_def *v1 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, src_row1, k_a), 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         nir_def *w0 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row0, 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         nir_def *w1 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row1, 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         store_vec4_lds(a_dst0_byte, kShAHiOff, kShALoOff, v0);
+         store_vec4_lds(a_dst1_byte, kShAHiOff, kShALoOff, v1);
+         store_vec4_lds(b_dst0_byte, kShBHiOff, kShBLoOff, w0);
+         store_vec4_lds(b_dst1_byte, kShBHiOff, kShBLoOff, w1);
       }
+      nir_push_else(&b, fast_tile);
+      {
+         nir_def *v0 = load_f32x4_clamped(m0_ok, k_a, ic, srcBuf, nir_iadd(&b, src_row0, k_a));
+         nir_def *v1 = load_f32x4_clamped(m1_ok, k_a, ic, srcBuf, nir_iadd(&b, src_row1, k_a));
+         nir_def *w0 = load_f32x4_clamped(nir_ult(&b, k_b0, ic), wg_n_bn, oc, wtBuf, wt_row0);
+         nir_def *w1 = load_f32x4_clamped(nir_ult(&b, k_b1, ic), wg_n_bn, oc, wtBuf, wt_row1);
+         store_vec4_lds(a_dst0_byte, kShAHiOff, kShALoOff, v0);
+         store_vec4_lds(a_dst1_byte, kShAHiOff, kShALoOff, v1);
+         store_vec4_lds(b_dst0_byte, kShBHiOff, kShBLoOff, w0);
+         store_vec4_lds(b_dst1_byte, kShBHiOff, kShBLoOff, w1);
+      }
+      nir_pop_if(&b, fast_tile);
 
       emit_mma_tile();
       nir_store_var(&b, k0_var, nir_iadd_imm(&b, k0, 16), 1);
@@ -1991,6 +2015,7 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
                                nir_imul(&b, nir_iadd(&b, nir_imul(&b, iy1, in_w), ix1), src_stride_x));
       nir_def *wt_tap = nir_iadd(&b, wt_base_el,
                                  nir_imul(&b, nir_iadd(&b, nir_imul(&b, ky, kw), kx), wt_stride_k));
+      nir_def *wave_full_in = nir_iand(&b, wg_full_n, nir_vote_all(&b, 1, nir_iand(&b, p0_ok, p1_ok)));
 
       nir_variable *c0_var = nir_local_variable_create(b.impl, glsl_uint_type(), "c0");
       nir_store_var(&b, c0_var, zero_i, 1);
@@ -2000,23 +2025,53 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, c_done);
 
-      for (uint32_t j = 0u; j < 4u; ++j) {
-         nir_def *cc = nir_iadd_imm(&b, nir_iadd(&b, c0, ak_c), static_cast<int>(j));
-         nir_def *v0 = load_f32_or_zero(p0_ok, srcBuf, nir_iadd(&b, pix0, cc));
-         nir_def *v1 = load_f32_or_zero(p1_ok, srcBuf, nir_iadd(&b, pix1, cc));
-         store_a(nir_iadd_imm(&b, a_dst0, static_cast<int>(j)), v0);
-         store_a(nir_iadd_imm(&b, a_dst1, static_cast<int>(j)), v1);
-      }
-
+      nir_def *cc = nir_iadd(&b, c0, ak_c);
       nir_def *wt_row0 = nir_iadd(&b, nir_iadd(&b, wt_tap, nir_imul(&b, nir_iadd(&b, c0, bk_r0), wt_stride_ic)), wg_n_bn);
       nir_def *wt_row1 = nir_iadd(&b, nir_iadd(&b, wt_tap, nir_imul(&b, nir_iadd(&b, c0, bk_r1), wt_stride_ic)), wg_n_bn);
-      for (uint32_t j = 0u; j < 4u; ++j) {
-         nir_def *n_ok = nir_ult(&b, nir_iadd_imm(&b, wg_n_bn, static_cast<int>(j)), oc);
-         nir_def *w0 = load_f32_or_zero(n_ok, wtBuf, nir_iadd_imm(&b, wt_row0, static_cast<int>(j)));
-         nir_def *w1 = load_f32_or_zero(n_ok, wtBuf, nir_iadd_imm(&b, wt_row1, static_cast<int>(j)));
-         store_b(nir_iadd_imm(&b, b_dst0, static_cast<int>(j)), w0);
-         store_b(nir_iadd_imm(&b, b_dst1, static_cast<int>(j)), w1);
+
+      nir_if *fast_c = nir_push_if(&b, wave_full_in);
+      {
+         /* Wave-uniform interior pixels + full OC tile: 4 overlapped global_load_dwordx4! */
+         nir_def *v0 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, pix0, cc), 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         nir_def *v1 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, pix1, cc), 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         nir_def *w0 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row0, 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         nir_def *w1 = nir_load_ssbo(&b, 4, 32, wtBuf, nir_ishl_imm(&b, wt_row1, 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         store_vec4_lds(a_dst0_byte, kShAHiOff, kShALoOff, v0);
+         store_vec4_lds(a_dst1_byte, kShAHiOff, kShALoOff, v1);
+         store_vec4_lds(b_dst0_byte, kShBHiOff, kShBLoOff, w0);
+         store_vec4_lds(b_dst1_byte, kShBHiOff, kShBLoOff, w1);
       }
+      nir_push_else(&b, fast_c);
+      {
+         nir_if *p0_if = nir_push_if(&b, p0_ok);
+         nir_def *lv0 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, pix0, cc), 2u),
+                                      .access = ro_acc, .align_mul = 4);
+         nir_push_else(&b, p0_if);
+         nir_def *zv0 = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+         nir_pop_if(&b, p0_if);
+         nir_def *v0 = nir_if_phi(&b, lv0, zv0);
+
+         nir_if *p1_if = nir_push_if(&b, p1_ok);
+         nir_def *lv1 = nir_load_ssbo(&b, 4, 32, srcBuf, nir_ishl_imm(&b, nir_iadd(&b, pix1, cc), 2u),
+                                      .access = ro_acc, .align_mul = 4);
+         nir_push_else(&b, p1_if);
+         nir_def *zv1 = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+         nir_pop_if(&b, p1_if);
+         nir_def *v1 = nir_if_phi(&b, lv1, zv1);
+
+         nir_def *t1 = nir_imm_true(&b);
+         nir_def *w0 = load_f32x4_clamped(t1, wg_n_bn, oc, wtBuf, wt_row0);
+         nir_def *w1 = load_f32x4_clamped(t1, wg_n_bn, oc, wtBuf, wt_row1);
+         store_vec4_lds(a_dst0_byte, kShAHiOff, kShALoOff, v0);
+         store_vec4_lds(a_dst1_byte, kShAHiOff, kShALoOff, v1);
+         store_vec4_lds(b_dst0_byte, kShBHiOff, kShBLoOff, w0);
+         store_vec4_lds(b_dst1_byte, kShBHiOff, kShBLoOff, w1);
+      }
+      nir_pop_if(&b, fast_c);
 
       emit_mma_tile();
       nir_store_var(&b, c0_var, nir_iadd_imm(&b, c0, 16), 1);
@@ -2048,6 +2103,7 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, k_done);
 
+      nir_def *v0_ch[4], *v1_ch[4];
       for (uint32_t j = 0u; j < 4u; ++j) {
          nir_def *kk = nir_iadd_imm(&b, nir_iadd(&b, k0, ak_c), static_cast<int>(j));
          nir_if *kk_if = nir_push_if(&b, nir_ult(&b, kk, k_total));
@@ -2080,11 +2136,11 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
          nir_def *zf0 = nir_imm_float(&b, 0.0f);
          nir_def *zf1 = nir_imm_float(&b, 0.0f);
          nir_pop_if(&b, kk_if);
-         nir_def *v0 = nir_if_phi(&b, lv0, zf0);
-         nir_def *v1 = nir_if_phi(&b, lv1, zf1);
-         store_a(nir_iadd_imm(&b, a_dst0, static_cast<int>(j)), v0);
-         store_a(nir_iadd_imm(&b, a_dst1, static_cast<int>(j)), v1);
+         v0_ch[j] = nir_if_phi(&b, lv0, zf0);
+         v1_ch[j] = nir_if_phi(&b, lv1, zf1);
       }
+      store_vec4_lds(a_dst0_byte, kShAHiOff, kShALoOff, nir_vec4(&b, v0_ch[0], v0_ch[1], v0_ch[2], v0_ch[3]));
+      store_vec4_lds(a_dst1_byte, kShAHiOff, kShALoOff, nir_vec4(&b, v1_ch[0], v1_ch[1], v1_ch[2], v1_ch[3]));
 
       nir_def *k_b0 = nir_iadd(&b, k0, bk_r0);
       nir_def *k_b1 = nir_iadd(&b, k0, bk_r1);
@@ -2103,22 +2159,87 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
                                                nir_imul(&b, cb1, wt_stride_ic)),
                                   wg_n_bn);
 
-      for (uint32_t j = 0u; j < 4u; ++j) {
-         nir_def *n_ok = nir_ult(&b, nir_iadd_imm(&b, wg_n_bn, static_cast<int>(j)), oc);
-         nir_def *w0 = load_f32_or_zero(nir_iand(&b, n_ok, kb0_ok), wtBuf, nir_iadd_imm(&b, wt_row0, static_cast<int>(j)));
-         nir_def *w1 = load_f32_or_zero(nir_iand(&b, n_ok, kb1_ok), wtBuf, nir_iadd_imm(&b, wt_row1, static_cast<int>(j)));
-         store_b(nir_iadd_imm(&b, b_dst0, static_cast<int>(j)), w0);
-         store_b(nir_iadd_imm(&b, b_dst1, static_cast<int>(j)), w1);
-      }
+      nir_def *w0 = load_f32x4_clamped(kb0_ok, wg_n_bn, oc, wtBuf, wt_row0);
+      nir_def *w1 = load_f32x4_clamped(kb1_ok, wg_n_bn, oc, wtBuf, wt_row1);
+      store_vec4_lds(b_dst0_byte, kShBHiOff, kShBLoOff, w0);
+      store_vec4_lds(b_dst1_byte, kShBHiOff, kShBLoOff, w1);
 
       emit_mma_tile();
       nir_store_var(&b, k0_var, nir_iadd_imm(&b, k0, 16), 1);
       nir_pop_loop(&b, k_loop);
    }
 
-   /* Epilogue: store each 16x16 accumulator through subgroup-private shOut[sg*256] to outBuf. */
-   nir_def *sg_out_byte = nir_iadd_imm(&b, nir_ishl_imm(&b, sg, 10u), static_cast<int>(shOut_off));
+   /* Row-wise vectorized epilogue: reuse shA/shB at offset 0 (4 waves x 1024 B = 4096 B).
+    * Each lane owns 1 row (ep_row = lane >> 1) x 8 consecutive channels (ep_col = (lane & 1) * 8),
+    * computing m / out_w only twice total (once per rm) and coalescing vec4 stores on unit stride. */
+   nir_def *sg_out_byte = nir_ishl_imm(&b, sg, 10u);
+   nir_def *ep_row = nir_ushr_imm(&b, lane, 1u);                         /* 0..15 */
+   nir_def *ep_col = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 1u), 3u);   /* 0 or 8 */
+   nir_def *lds_row_byte = nir_iadd(&b, sg_out_byte,
+                                    nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, ep_row, 4u), ep_col), 2u));
+
+   nir_def *unit_c = nir_ieq_imm(&b, out_stride_c, 1);
+   if (biasBuf) unit_c = nir_iand(&b, unit_c, nir_ieq_imm(&b, bias_stride_c, 1));
+   if (resBuf) unit_c = nir_iand(&b, unit_c, nir_ieq_imm(&b, res_stride_c, 1));
+
+   auto apply_epilogue_vec4 = [&](nir_def *v, nir_def *bv, nir_def *rv) -> nir_def * {
+      if (key.epilogue == 0u) return v;
+      nir_def *bval = nir_fadd(&b, bv, v);
+      if (key.epilogue == 1u) return bval;
+      if (key.epilogue == 2u) return nir_fmax(&b, bval, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f));
+      if (key.epilogue == 3u) {
+         return nir_fclamp(&b, bval, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f),
+                           nir_imm_vec4(&b, 6.0f, 6.0f, 6.0f, 6.0f));
+      }
+      if (key.epilogue == 4u) return nir_fadd(&b, bval, rv);
+      if (key.epilogue == 5u) return nir_fadd(&b, rv, nir_fmax(&b, bval, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f)));
+      /* Epilogue 6: NaN-safe tanh(y) = 1 - 2/(exp2(y*2*log2e)+1) for y <= 10.0. */
+      nir_def *half = nir_imm_vec4(&b, 0.5f, 0.5f, 0.5f, 0.5f);
+      nir_def *y = nir_fmin(&b, nir_fmul(&b, bval, half), nir_imm_vec4(&b, 10.0f, 10.0f, 10.0f, 10.0f));
+      nir_def *e2y = nir_fexp2(&b, nir_fmul(&b, y, nir_imm_vec4(&b, 2.8853900817779268f, 2.8853900817779268f,
+                                                                2.8853900817779268f, 2.8853900817779268f)));
+      nir_def *one = nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f);
+      nir_def *two = nir_imm_vec4(&b, 2.0f, 2.0f, 2.0f, 2.0f);
+      nir_def *th = nir_fsub(&b, one, nir_fdiv(&b, two, nir_fadd(&b, e2y, one)));
+      return nir_fadd(&b, nir_fmul(&b, th, half), half);
+   };
+
+   auto apply_epilogue_scalar = [&](nir_def *val, nir_def *n, nir_def *res_xy) -> nir_def * {
+      if (key.epilogue == 0u) return val;
+      nir_def *b_idx = nir_iadd(&b, bias_base_el, nir_imul(&b, n, bias_stride_c));
+      nir_def *bv = nir_load_ssbo(&b, 1, 32, biasBuf, nir_ishl_imm(&b, b_idx, 2u),
+                                  .access = ro_acc, .align_mul = 4);
+      nir_def *bval = nir_fadd(&b, bv, val);
+      if (key.epilogue == 1u) return bval;
+      if (key.epilogue == 2u) return nir_fmax(&b, bval, nir_imm_float(&b, 0.0f));
+      if (key.epilogue == 3u) return nir_fclamp(&b, bval, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 6.0f));
+      if (key.epilogue == 4u || key.epilogue == 5u) {
+         nir_def *r_idx = nir_iadd(&b, res_xy, nir_imul(&b, n, res_stride_c));
+         nir_def *rv = nir_load_ssbo(&b, 1, 32, resBuf, nir_ishl_imm(&b, r_idx, 2u),
+                                     .access = ro_acc, .align_mul = 4);
+         if (key.epilogue == 4u) return nir_fadd(&b, bval, rv);
+         return nir_fadd(&b, rv, nir_fmax(&b, bval, nir_imm_float(&b, 0.0f)));
+      }
+      nir_def *half = nir_imm_float(&b, 0.5f);
+      nir_def *y = nir_fmin(&b, nir_fmul(&b, bval, half), nir_imm_float(&b, 10.0f));
+      nir_def *e2y = nir_fexp2(&b, nir_fmul(&b, y, nir_imm_float(&b, 2.8853900817779268f)));
+      nir_def *th = nir_fsub(&b, nir_imm_float(&b, 1.0f),
+                             nir_fdiv(&b, nir_imm_float(&b, 2.0f),
+                                      nir_fadd(&b, e2y, nir_imm_float(&b, 1.0f))));
+      return nir_fadd(&b, nir_fmul(&b, th, half), half);
+   };
+
    for (uint32_t rm = 0u; rm < 2u; ++rm) {
+      nir_def *m = nir_iadd(&b, wg_m, nir_iadd(&b, nir_iadd_imm(&b, sg_m, static_cast<int>(rm * 16u)), ep_row));
+      nir_def *m_ok = nir_ult(&b, m, m_total);
+      nir_def *oy = nir_udiv(&b, m, out_w);
+      nir_def *ox = nir_isub(&b, m, nir_imul(&b, oy, out_w));
+      nir_def *out_xy = nir_iadd(&b, out_base_el,
+                                 nir_iadd(&b, nir_imul(&b, ox, out_stride_x), nir_imul(&b, oy, out_stride_y)));
+      nir_def *res_xy = resBuf ? nir_iadd(&b, res_base_el,
+                                          nir_iadd(&b, nir_imul(&b, ox, res_stride_x), nir_imul(&b, oy, res_stride_y)))
+                               : nullptr;
+
       for (uint32_t rn = 0u; rn < 2u; ++rn) {
          nir_deref_instr *dc = nir_build_deref_var(&b, acc[rm][rn]);
          nir_deref_instr *dst_lds = nir_build_deref_cast(&b, sg_out_byte, nir_var_mem_shared,
@@ -2127,61 +2248,51 @@ gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_op
                         .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
          meta_emit_sg_shared_barrier(b);
 
-         nir_def *base_m = nir_iadd(&b, wg_m, nir_iadd_imm(&b, sg_m, static_cast<int>(rm * 16u)));
-         nir_def *base_n = nir_iadd(&b, wg_n, nir_iadd_imm(&b, sg_n, static_cast<int>(rn * 16u)));
-         for (uint32_t it = 0u; it < 8u; ++it) {
-            nir_def *e = nir_iadd_imm(&b, lane, static_cast<int>(it * 32u));
-            nir_def *lr = nir_ushr_imm(&b, e, 4u);
-            nir_def *lc = nir_iand_imm(&b, e, 15u);
-            nir_def *m = nir_iadd(&b, base_m, lr);
-            nir_def *n = nir_iadd(&b, base_n, lc);
-            nir_if *ob = nir_push_if(&b, nir_iand(&b, nir_ult(&b, m, m_total), nir_ult(&b, n, oc)));
+         nir_def *v0 = nir_load_shared(&b, 4, 32, lds_row_byte, .align_mul = 16);
+         nir_def *v1 = nir_load_shared(&b, 4, 32, nir_iadd_imm(&b, lds_row_byte, 16), .align_mul = 16);
+         nir_def *n0 = nir_iadd(&b, wg_n, nir_iadd(&b, nir_iadd_imm(&b, sg_n, static_cast<int>(rn * 16u)), ep_col));
 
-            nir_def *oy = nir_udiv(&b, m, out_w);
-            nir_def *ox = nir_isub(&b, m, nir_imul(&b, oy, out_w));
-            nir_def *val = nir_load_shared(&b, 1, 32, nir_iadd(&b, sg_out_byte, nir_ishl_imm(&b, e, 2u)),
-                                           .align_mul = 4);
-
-            if (key.epilogue >= 1u) {
-               nir_def *b_idx = nir_iadd(&b, bias_base_el, nir_imul(&b, n, bias_stride_c));
-               nir_def *bv = nir_load_ssbo(&b, 1, 32, biasBuf, nir_ishl_imm(&b, b_idx, 2u),
-                                           .access = ro_acc, .align_mul = 4);
-               nir_def *bval = nir_fadd(&b, bv, val);
-               if (key.epilogue == 1u) {
-                  val = bval;
-               } else if (key.epilogue == 2u) {
-                  val = nir_fmax(&b, bval, nir_imm_float(&b, 0.0f));
-               } else if (key.epilogue == 3u) {
-                  val = nir_fclamp(&b, bval, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 6.0f));
-               } else if (key.epilogue == 4u || key.epilogue == 5u) {
-                  nir_def *r_idx = nir_iadd(&b, nir_iadd(&b, res_base_el, nir_imul(&b, n, res_stride_c)),
-                                            nir_iadd(&b, nir_imul(&b, ox, res_stride_x), nir_imul(&b, oy, res_stride_y)));
-                  nir_def *rv = nir_load_ssbo(&b, 1, 32, resBuf, nir_ishl_imm(&b, r_idx, 2u),
-                                              .access = ro_acc, .align_mul = 4);
-                  if (key.epilogue == 4u) {
-                     val = nir_fadd(&b, bval, rv);
-                  } else {
-                     val = nir_fadd(&b, rv, nir_fmax(&b, bval, nir_imm_float(&b, 0.0f)));
-                  }
-               } else if (key.epilogue == 6u) {
-                  /* NaN-safe tanh(y) = 1 - 2/(exp2(y*2*log2e)+1) for y <= 10.0. */
-                  nir_def *half = nir_imm_float(&b, 0.5f);
-                  nir_def *y = nir_fmin(&b, nir_fmul(&b, bval, half), nir_imm_float(&b, 10.0f));
-                  nir_def *e2y = nir_fexp2(&b, nir_fmul(&b, y, nir_imm_float(&b, 2.8853900817779268f)));
-                  nir_def *th = nir_fsub(&b, nir_imm_float(&b, 1.0f),
-                                         nir_fdiv(&b, nir_imm_float(&b, 2.0f),
-                                                  nir_fadd(&b, e2y, nir_imm_float(&b, 1.0f))));
-                  val = nir_fadd(&b, nir_fmul(&b, th, half), half);
-               }
+         nir_def *vec_ok = nir_iand(&b, unit_c, nir_iand(&b, m_ok, nir_ult(&b, nir_iadd_imm(&b, n0, 7), oc)));
+         nir_if *vif = nir_push_if(&b, vec_ok);
+         {
+            nir_def *b0 = nullptr, *b1 = nullptr, *r0 = nullptr, *r1 = nullptr;
+            if (biasBuf) {
+               nir_def *b_el = nir_iadd(&b, bias_base_el, n0);
+               b0 = nir_load_ssbo(&b, 4, 32, biasBuf, nir_ishl_imm(&b, b_el, 2u), .access = ro_acc, .align_mul = 4);
+               b1 = nir_load_ssbo(&b, 4, 32, biasBuf, nir_ishl_imm(&b, nir_iadd_imm(&b, b_el, 4), 2u),
+                                  .access = ro_acc, .align_mul = 4);
             }
-
-            nir_def *dst_idx = nir_iadd(&b, nir_iadd(&b, out_base_el, nir_imul(&b, n, out_stride_c)),
-                                        nir_iadd(&b, nir_imul(&b, ox, out_stride_x), nir_imul(&b, oy, out_stride_y)));
-            nir_store_ssbo(&b, val, outBuf, nir_ishl_imm(&b, dst_idx, 2u),
-                           .write_mask = 1, .align_mul = 4);
-            nir_pop_if(&b, ob);
+            if (resBuf) {
+               nir_def *r_el = nir_iadd(&b, res_xy, n0);
+               r0 = nir_load_ssbo(&b, 4, 32, resBuf, nir_ishl_imm(&b, r_el, 2u), .access = ro_acc, .align_mul = 4);
+               r1 = nir_load_ssbo(&b, 4, 32, resBuf, nir_ishl_imm(&b, nir_iadd_imm(&b, r_el, 4), 2u),
+                                  .access = ro_acc, .align_mul = 4);
+            }
+            nir_def *o0 = apply_epilogue_vec4(v0, b0, r0);
+            nir_def *o1 = apply_epilogue_vec4(v1, b1, r1);
+            nir_def *dst_el = nir_iadd(&b, out_xy, n0);
+            nir_store_ssbo(&b, o0, outBuf, nir_ishl_imm(&b, dst_el, 2u), .write_mask = 0xF, .align_mul = 4);
+            nir_store_ssbo(&b, o1, outBuf, nir_ishl_imm(&b, nir_iadd_imm(&b, dst_el, 4), 2u),
+                           .write_mask = 0xF, .align_mul = 4);
          }
-         meta_emit_sg_shared_barrier(b);
+         nir_push_else(&b, vif);
+         {
+            nir_if *mif = nir_push_if(&b, nir_iand(&b, m_ok, nir_ult(&b, n0, oc)));
+            for (uint32_t j = 0u; j < 8u; ++j) {
+               nir_def *nj = nir_iadd_imm(&b, n0, static_cast<int>(j));
+               nir_def *vj = nir_channel(&b, (j < 4u) ? v0 : v1, j & 3u);
+               nir_if *nif = nir_push_if(&b, nir_ult(&b, nj, oc));
+               nir_def *ov = apply_epilogue_scalar(vj, nj, res_xy);
+               nir_def *dst_idx = nir_iadd(&b, out_xy, nir_imul(&b, nj, out_stride_c));
+               nir_store_ssbo(&b, ov, outBuf, nir_ishl_imm(&b, dst_idx, 2u), .write_mask = 1, .align_mul = 4);
+               nir_pop_if(&b, nif);
+            }
+            nir_pop_if(&b, mif);
+         }
+         nir_pop_if(&b, vif);
+
+         if (!(rm == 1u && rn == 1u))
+            meta_emit_sg_shared_barrier(b);
       }
    }
    return b.shader;
