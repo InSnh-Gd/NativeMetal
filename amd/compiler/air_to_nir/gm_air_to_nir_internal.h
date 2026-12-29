@@ -738,7 +738,13 @@ private:
             fn_name == "ndArrayConvolution2DAMD_NHWC") {
             return true;
         }
-        return extract_itanium_base_name(fn_name) == "ndArrayConvolution2DAMD_NHWC";
+        if (extract_itanium_base_name(fn_name) == "ndArrayConvolution2DAMD_NHWC") {
+            return true;
+        }
+        if (fn_name.size() >= 4u && fn_name[0] == '_' && fn_name[1] == 'Z') {
+            return fn_name.find("28ndArrayConvolution2DAMD_NHWC") != std::string::npos;
+        }
+        return false;
     }
 
     void prove_mps_conv2d_nhwc();

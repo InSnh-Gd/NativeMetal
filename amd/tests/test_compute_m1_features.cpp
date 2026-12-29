@@ -2394,6 +2394,8 @@ struct MpsProverCase {
    bool bad_fsub;
    bool bad_fp16;
    bool extra_slot;
+   bool vec4_stride_load;
+   bool unrolled_fma_loop;
    bool expect_ok;
 };
 
@@ -2404,7 +2406,8 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
    AirModule mod;
    /* Types:
     * 0=void, 1=i32, 2=f32, 3=v3i32, 4=ptr(as1,f32), 5=ptr(as2,i32), 6=fn_void,
-    * 7=f16, 8=ptr(as1,f16), 9=fn_f32_f32, 10=fn_f32_f32_f32, 11=fn_f32_f32_f32_f32 */
+    * 7=f16, 8=ptr(as1,f16), 9=fn_f32_f32, 10=fn_f32_f32_f32, 11=fn_f32_f32_f32_f32,
+    * 12=v4i32, 13=ptr(as2,v4i32), 14=v2i32, 15=ptr(as2,v2i32) */
    auto add_ty = [&](AirType t) -> uint32_t {
       mod.types.push_back(std::move(t));
       return static_cast<uint32_t>(mod.types.size() - 1u);
@@ -2421,6 +2424,10 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
    AirType t_fn1; t_fn1.kind = TypeKind::Function; t_fn1.elem_type = 2; t_fn1.fields = {2}; add_ty(t_fn1);
    AirType t_fn2; t_fn2.kind = TypeKind::Function; t_fn2.elem_type = 2; t_fn2.fields = {2, 2}; add_ty(t_fn2);
    AirType t_fn3; t_fn3.kind = TypeKind::Function; t_fn3.elem_type = 2; t_fn3.fields = {2, 2, 2}; add_ty(t_fn3);
+   AirType t_v4i32; t_v4i32.kind = TypeKind::Vector; t_v4i32.elem_type = 1; t_v4i32.count = 4; add_ty(t_v4i32);
+   AirType t_pv4i32_c; t_pv4i32_c.kind = TypeKind::Pointer; t_pv4i32_c.elem_type = 12; t_pv4i32_c.addr_space = 2; add_ty(t_pv4i32_c);
+   AirType t_v2i32; t_v2i32.kind = TypeKind::Vector; t_v2i32.elem_type = 1; t_v2i32.count = 2; add_ty(t_v2i32);
+   AirType t_pv2i32_c; t_pv2i32_c.kind = TypeKind::Pointer; t_pv2i32_c.elem_type = 14; t_pv2i32_c.addr_space = 2; add_ty(t_pv2i32_c);
    mod.precompute_type_layouts();
 
    auto add_decl = [&](const char *name, uint32_t fnty) -> uint32_t {
@@ -2437,6 +2444,7 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
    const uint32_t fn_fmin = add_decl("air.fmin.f32", 10);
    const uint32_t fn_clamp = add_decl("air.clamp.f32", 11);
    const uint32_t fn_tanh = add_decl("air.tanh.f32", 9);
+   const uint32_t fn_fma = add_decl("air.fma.f32", 11);
 
    AirFunction entry_fn;
    entry_fn.name = tc.fn_name;
@@ -2554,13 +2562,41 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
       AirInst l; l.kind = InstKind::Load; l.type_id = 1; l.alignment = 4; l.operands = {p};
       return emit(std::move(l));
    };
+   auto load_v4_sum_off = [&](uint32_t ptr, uint32_t byte_off) -> uint32_t {
+      AirInst g; g.kind = InstKind::Gep; g.type_id = 5; g.aux_type_id = 1;
+      g.operands = {ptr, add_ci32(byte_off / 4u)};
+      const uint32_t p = emit(std::move(g));
+      AirInst bc; bc.kind = InstKind::Cast; bc.opcode = 11; /* BitCast */ bc.type_id = 13; bc.operands = {p};
+      const uint32_t vp = emit(std::move(bc));
+      AirInst l; l.kind = InstKind::Load; l.type_id = 12; l.alignment = 16; l.operands = {vp};
+      const uint32_t vec = emit(std::move(l));
+      uint32_t sum = 0u;
+      for (uint32_t c = 0u; c < 3u; ++c) {
+         AirInst ee; ee.kind = InstKind::ExtractElement; ee.type_id = 1; ee.operands = {vec, add_ci32(c)};
+         const uint32_t lane = emit(std::move(ee));
+         sum = (c == 0u) ? lane : emit_iadd(sum, lane);
+      }
+      return sum;
+   };
+   auto load_v2_first_off = [&](uint32_t ptr, uint32_t byte_off) -> uint32_t {
+      AirInst g; g.kind = InstKind::Gep; g.type_id = 5; g.aux_type_id = 1;
+      g.operands = {ptr, add_ci32(byte_off / 4u)};
+      const uint32_t p = emit(std::move(g));
+      AirInst bc; bc.kind = InstKind::Cast; bc.opcode = 11; /* BitCast */ bc.type_id = 15; bc.operands = {p};
+      const uint32_t vp = emit(std::move(bc));
+      AirInst l; l.kind = InstKind::Load; l.type_id = 14; l.alignment = 8; l.operands = {vp};
+      const uint32_t vec = emit(std::move(l));
+      AirInst ee; ee.kind = InstKind::ExtractElement; ee.type_id = 1; ee.operands = {vec, add_ci32(0u)};
+      return emit(std::move(ee));
+   };
 
    /* Load required buf26 words and accumulate into live index so DCE keeps every load. */
    uint32_t acc_idx = load_u32_off(v_b26, 0u);
    if (v_lane != 0u) acc_idx = emit_iadd(acc_idx, v_lane);
    auto use_b26 = [&](uint32_t byte_off) { acc_idx = emit_iadd(acc_idx, load_u32_off(v_b26, byte_off)); };
    use_b26(8u);
-   use_b26(16u);
+   if (tc.vec4_stride_load) acc_idx = emit_iadd(acc_idx, load_v2_first_off(v_b26, 16u)); /* +16 and pad +20 */
+   else use_b26(16u);
    use_b26(32u);
    use_b26(144u);
    if (tc.sig_kind == 1) use_b26(12u);
@@ -2573,14 +2609,19 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
       use_b26(64u);
       if (tc.conv_kind == 3u) use_b26(52u);
    }
-   if (tc.bad_b26_off) use_b26(56u); /* unknown/asymmetric stride_y -> must fail closed */
+   if (tc.bad_b26_off) use_b26(56u); /* scalar asymmetric stride_y -> must fail closed */
 
    if (v_b23 != 0u) {
       auto use_b23 = [&](uint32_t byte_off) { acc_idx = emit_iadd(acc_idx, load_u32_off(v_b23, byte_off)); };
       use_b23(192u);
-      use_b23(272u);
-      use_b23(276u);
-      use_b23(280u);
+      if (tc.vec4_stride_load) {
+         /* uint4 stride struct (+272,+276,+280,+284): word +284 is strideN tail. */
+         acc_idx = emit_iadd(acc_idx, load_v4_sum_off(v_b23, 272u));
+      } else {
+         use_b23(272u);
+         use_b23(276u);
+         use_b23(280u);
+      }
       if (tc.sig_kind == 3) {
          use_b23(352u);
          use_b23(356u);
@@ -2612,9 +2653,20 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
    };
    const uint32_t sv = load_data(v_src, acc_idx, data_ptr_ty, data_val_ty);
    const uint32_t wv = load_data(v_wt, acc_idx, data_ptr_ty, data_val_ty);
-   AirInst fmul; fmul.kind = InstKind::BinOp; fmul.type_id = data_val_ty; fmul.opcode = 2; /* FMul */
-   fmul.operands = {sv, wv};
-   uint32_t val = emit(std::move(fmul));
+   uint32_t val = 0u;
+   if (tc.unrolled_fma_loop && !tc.bad_fp16) {
+      /* Unrolled FP32 FMA inner loop (4 air.fma.f32 ops, 0 standalone fmul). */
+      val = add_cf32(0.0f);
+      for (int k = 0; k < 4; ++k) {
+         AirInst c; c.kind = InstKind::Call; c.type_id = 2; c.aux_type_id = 11;
+         c.callee_val_id = fn_fma; c.operands = {sv, wv, val};
+         val = emit(std::move(c));
+      }
+   } else {
+      AirInst fmul; fmul.kind = InstKind::BinOp; fmul.type_id = data_val_ty; fmul.opcode = 2; /* FMul */
+      fmul.operands = {sv, wv};
+      val = emit(std::move(fmul));
+   }
 
    if (tc.bad_fsub) {
       AirInst fsub; fsub.kind = InstKind::BinOp; fsub.type_id = data_val_ty; fsub.opcode = 1; /* FSub */
@@ -2714,30 +2766,35 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
 {
    static constexpr const char *kRaw = "AMDConvolution::ndArrayConvolution2DAMD_NHWC";
    static constexpr const char *kMangled = "_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCEv";
+   static constexpr const char *kTemplated = "_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCIffEET_v";
    const MpsProverCase cases[] = {
-       {"sig_a_1x1_none_raw",     kRaw,     1, 1, 0, false, 5, true,  false, false, false, false, false, false, true},
-       {"sig_a_kxk_none_mangled", kMangled, 1, 2, 0, true,  4, true,  false, false, false, false, false, false, true},
-       {"sig_b_1x1_bias",         kRaw,     2, 1, 1, false, 5, true,  false, false, false, false, false, false, true},
-       {"sig_b_kxk_relu",         kMangled, 2, 2, 2, true,  6, true,  false, false, false, false, false, false, true},
-       {"sig_b_kxk_relu6",        kRaw,     2, 3, 3, false, 5, true,  false, false, false, false, false, false, true},
-       {"sig_b_kxk_tanh_sig",     kMangled, 2, 2, 6, false, 5, true,  false, false, false, false, false, false, true},
-       {"sig_c_kxk_bias_res",     kRaw,     3, 2, 4, true,  4, true,  false, false, false, false, false, false, true},
-       {"sig_d_strided_relu_res", kMangled, 4, 3, 5, false, 5, true,  false, false, false, false, false, false, true},
+       {"sig_a_1x1_none_raw",     kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_a_kxk_none_mangled", kMangled,   1, 2, 0, true,  4, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_b_1x1_bias",         kRaw,       2, 1, 1, false, 5, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_b_kxk_relu",         kMangled,   2, 2, 2, true,  6, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_b_kxk_relu6",        kRaw,       2, 3, 3, false, 5, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_b_kxk_tanh_sig",     kMangled,   2, 2, 6, false, 5, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_c_kxk_bias_res",     kRaw,       3, 2, 4, true,  4, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_d_strided_relu_res", kMangled,   4, 3, 5, false, 5, true,  false, false, false, false, false, false, false, false, true},
+       /* Regression cases: templated Itanium name, uint4/uint2 vector stride loads, unrolled FMA inner loop */
+       {"sig_b_templated_name",   kTemplated, 2, 2, 2, false, 5, true,  false, false, false, false, false, false, false, false, true},
+       {"sig_b_vec4_b23_strides", kTemplated, 2, 2, 1, false, 5, true,  false, false, false, false, false, false, true,  false, true},
+       {"sig_b_unrolled_fma",     kRaw,       2, 2, 2, false, 5, true,  false, false, false, false, false, false, true,  true,  true},
        /* Negative fail-closed cases */
-       {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false},
-       {"neg_no_simd32",          kRaw,     1, 1, 0, false, 5, false, false, false, false, false, false, false, false},
-       {"neg_bad_b26_off",        kRaw,     1, 2, 0, false, 5, true,  true,  false, false, false, false, false, false},
-       {"neg_bad_b23_off",        kRaw,     2, 1, 1, false, 5, true,  false, true,  false, false, false, false, false},
-       {"neg_bad_fconst",         kRaw,     2, 1, 1, false, 5, true,  false, false, true,  false, false, false, false},
-       {"neg_bad_fsub",           kRaw,     1, 1, 0, false, 5, true,  false, false, false, true,  false, false, false},
-       {"neg_bad_fp16",           kRaw,     1, 1, 0, false, 5, true,  false, false, false, false, true,  false, false},
-       {"neg_extra_slot",         kRaw,     1, 1, 0, false, 5, true,  false, false, false, false, false, true,  false},
+       {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false},
+       {"neg_no_simd32",          kRaw,       1, 1, 0, false, 5, false, false, false, false, false, false, false, false, false, false},
+       {"neg_bad_b26_off",        kRaw,       1, 2, 0, false, 5, true,  true,  false, false, false, false, false, false, false, false},
+       {"neg_bad_b23_off",        kRaw,       2, 1, 1, false, 5, true,  false, true,  false, false, false, false, false, false, false},
+       {"neg_bad_fconst",         kRaw,       2, 1, 1, false, 5, true,  false, false, true,  false, false, false, false, false, false},
+       {"neg_bad_fsub",           kRaw,       1, 1, 0, false, 5, true,  false, false, false, true,  false, false, false, false, false},
+       {"neg_bad_fp16",           kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, true,  false, false, false, false},
+       {"neg_extra_slot",         kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, false, true,  false, false, false},
    };
    for (const auto &tc : cases) {
       if (run_mps_prover_case(nir_opts, tc) != 0)
          return 1;
    }
-   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (8 positive + 8 negative cases)\n", target_name);
+   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (11 positive + 8 negative cases)\n", target_name);
    return 0;
 }
 

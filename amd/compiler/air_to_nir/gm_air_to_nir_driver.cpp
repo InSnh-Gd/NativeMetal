@@ -402,22 +402,44 @@ GmAirNirOutput AirToNirLowerer::run() {
 void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         meta_.mps_conv2d = {};
         if (!b_.shader || b_.shader->info.stage != MESA_SHADER_COMPUTE || !mps_conv2d_hints_.active) return;
-        if (mps_conv2d_hints_.has_forbidden_op) return;
-        if (!meta_.requires_simdgroup_32 && b_.shader->info.api_subgroup_size != 32u) return;
-        if (meta_.uses_rt || meta_.uses_tier2_heap || meta_.uses_stage_input ||
-            meta_.uses_log || meta_.is_tile_shader || meta_.dynamic_threadgroup_table) {
+
+        auto log_prover = [&](const char *status, const char *reason, uint32_t a = 0u, uint32_t b = 0u) {
+            static const bool kLog = []() {
+                const char *e = std::getenv("GARNET_MPS_WMMA_LOG");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
+            if (kLog) {
+                std::fprintf(stderr, "garnet-mps-conv2d-prover: %s fn=%s reason=%s a=0x%x b=0x%x\n",
+                             status, entry_.func_name.c_str(), reason, a, b);
+            }
+        };
+
+        if (mps_conv2d_hints_.has_forbidden_op) { log_prover("REJECT", "forbidden_intrinsic"); return; }
+        if (!meta_.requires_simdgroup_32 && b_.shader->info.api_subgroup_size != 32u) {
+            log_prover("REJECT", "not_simd32", b_.shader->info.api_subgroup_size);
             return;
         }
-        if (exec_list_length(&b_.shader->functions) != 1u) return;
+        if (meta_.uses_rt || meta_.uses_tier2_heap || meta_.uses_stage_input ||
+            meta_.uses_log || meta_.is_tile_shader || meta_.dynamic_threadgroup_table) {
+            log_prover("REJECT", "unsupported_feature_flags");
+            return;
+        }
+        if (exec_list_length(&b_.shader->functions) != 1u) { log_prover("REJECT", "multi_func"); return; }
 
         // 1. Prove exact Metal buffer slot signature (sig_a..d) with zero textures/samplers/argbufs.
         uint32_t slot_mask = 0u;
         for (const auto &bind : meta_.bindings) {
             if (bind.kind == GM_AIR_BIND_STAGE_TABLE || bind.kind == GM_AIR_BIND_BUFFER_THREADGROUP) continue;
-            if (bind.kind != GM_AIR_BIND_BUFFER_DEVICE && bind.kind != GM_AIR_BIND_BUFFER_CONSTANT) return;
-            if (bind.desc_set != 0u || bind.array_length != 1u || bind.metal_index >= 31u) return;
+            if (bind.kind != GM_AIR_BIND_BUFFER_DEVICE && bind.kind != GM_AIR_BIND_BUFFER_CONSTANT) {
+                log_prover("REJECT", "non_buffer_binding", bind.kind, bind.metal_index);
+                return;
+            }
+            if (bind.desc_set != 0u || bind.array_length != 1u || bind.metal_index >= 31u) {
+                log_prover("REJECT", "bad_binding_attr", bind.desc_set, bind.metal_index);
+                return;
+            }
             const uint32_t bit = 1u << bind.metal_index;
-            if (slot_mask & bit) return;
+            if (slot_mask & bit) { log_prover("REJECT", "dup_slot", bind.metal_index); return; }
             slot_mask |= bit;
         }
 
@@ -439,6 +461,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         } else if (slot_mask == kSigD) {
             sig_kind = 4; out_slot = 3;  bias_slot = 2;  res_slot = 0;  has_buf23 = 1u; buf23_min_bytes = 284u;
         } else {
+            log_prover("REJECT", "slot_mask_mismatch", slot_mask);
             return;
         }
 
@@ -496,6 +519,9 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                 default:   return 0u;
             }
         };
+        auto b26_vec_pad_ok = [](uint64_t woff) -> bool {
+            return woff == 20u || woff == 56u || woff == 60u || woff == 72u || woff == 76u;
+        };
         auto b23_word_bit = [](uint64_t off) -> uint32_t {
             switch (off) {
                 case 32u:  return kB23_32;
@@ -511,11 +537,21 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                 default:   return 0u;
             }
         };
+        auto b23_vec_pad_ok = [](uint64_t woff) -> bool {
+            return woff == 44u || woff == 196u || woff == 200u || woff == 204u ||
+                   woff == 284u || woff == 364u;
+        };
 
         auto resolve_res_slot = [](nir_def *d, uint32_t &out_slot) -> bool {
             for (int depth = 0; depth < 8 && d; ++depth) {
                 nir_instr *ins = nir_def_instr(d);
                 if (!ins) return false;
+                if (ins->type == nir_instr_type_load_const) {
+                    uint64_t sv = 0;
+                    if (!eval_const_u64(d, sv) || sv > 31u) return false;
+                    out_slot = static_cast<uint32_t>(sv);
+                    return true;
+                }
                 if (ins->type == nir_instr_type_alu) {
                     auto *alu = nir_instr_as_alu(ins);
                     if (alu->op == nir_op_mov) {
@@ -539,9 +575,69 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             return false;
         };
 
+        // Trace 64-bit global addresses emitted by FP32 simdgroup_matrix_8x8_load/store back to
+        // their stage-table Metal buffer slot (slot * 8 bytes in kGmStageTableSlot).
+        auto resolve_global_slot = [&](auto &self, nir_def *d, uint32_t &out_slot, int depth) -> bool {
+            if (!d || depth > 12) return false;
+            nir_instr *ins = nir_def_instr(d);
+            if (!ins) return false;
+            if (ins->type == nir_instr_type_intrinsic) {
+                auto *intr = nir_instr_as_intrinsic(ins);
+                if (intr->intrinsic == nir_intrinsic_load_ubo) {
+                    uint32_t rslot = UINT32_MAX;
+                    uint64_t off = 0u;
+                    if (resolve_res_slot(intr->src[0].ssa, rslot) && rslot == kGmStageTableSlot &&
+                        eval_const_u64(intr->src[1].ssa, off) && (off & 7u) == 0u && (off / 8u) < 31u) {
+                        out_slot = static_cast<uint32_t>(off / 8u);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (ins->type == nir_instr_type_alu) {
+                auto *alu = nir_instr_as_alu(ins);
+                if (alu->op == nir_op_mov || alu->op == nir_op_pack_64_2x32) {
+                    return self(self, alu->src[0].src.ssa, out_slot, depth + 1);
+                }
+                if (alu->op == nir_op_pack_64_2x32_split) {
+                    uint32_t s0 = UINT32_MAX, s1 = UINT32_MAX;
+                    if (self(self, alu->src[0].src.ssa, s0, depth + 1) &&
+                        self(self, alu->src[1].src.ssa, s1, depth + 1) && s0 == s1) {
+                        out_slot = s0;
+                        return true;
+                    }
+                    return false;
+                }
+                if (alu->op == nir_op_iadd) {
+                    uint32_t s = UINT32_MAX;
+                    if (self(self, alu->src[0].src.ssa, s, depth + 1)) { out_slot = s; return true; }
+                    if (self(self, alu->src[1].src.ssa, s, depth + 1)) { out_slot = s; return true; }
+                    return false;
+                }
+                if (alu->op == nir_op_bcsel) {
+                    uint32_t s1 = UINT32_MAX, s2 = UINT32_MAX;
+                    if (self(self, alu->src[1].src.ssa, s1, depth + 1) &&
+                        self(self, alu->src[2].src.ssa, s2, depth + 1) && s1 == s2) {
+                        out_slot = s1;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            return false;
+        };
+
+        auto is_allowed_data_read_slot = [&](uint32_t s) -> bool {
+            return s == 29u || s == 28u ||
+                   (bias_slot >= 0 && s == static_cast<uint32_t>(bias_slot)) ||
+                   (res_slot >= 0 && s == static_cast<uint32_t>(res_slot));
+        };
+
         uint32_t b26_mask = 0u, b23_mask = 0u;
         bool bad_b26 = false, bad_b23 = false, forbidden = false;
-        uint32_t ext_mask = 0u, fconst_flags = 0u, fmul_count = 0u;
+        const char *reject_reason = "unknown";
+        uint32_t reject_a = 0u, reject_b = 0u;
+        uint32_t ext_mask = 0u, fconst_flags = 0u, fmul_count = 0u, fma_count = 0u;
         uint8_t tile_n_shift = 0u;
         std::unordered_set<const nir_def *> wg_vec_defs;
         std::unordered_set<const nir_def *> wg_y_defs;
@@ -574,7 +670,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             nir_foreach_block (block, impl) {
                 nir_foreach_instr (instr, block) {
                     if (instr->type == nir_instr_type_tex || instr->type == nir_instr_type_call) {
-                        forbidden = true;
+                        forbidden = true; reject_reason = "tex_or_call";
                         break;
                     }
                     if (instr->type == nir_instr_type_intrinsic) {
@@ -587,7 +683,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             case nir_intrinsic_load_ubo: {
                                 uint32_t slot = UINT32_MAX;
                                 if (!resolve_res_slot(intr->src[0].ssa, slot)) {
-                                    forbidden = true;
+                                    forbidden = true; reject_reason = "unresolved_load_slot";
                                     break;
                                 }
                                 if (slot == kGmStageTableSlot) break;
@@ -598,7 +694,8 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                     if (!eval_const_u64(intr->src[1].ssa, off) ||
                                         (off & 3u) != 0u || (bs != 32u && bs != 64u) ||
                                         intr->def.num_components * (bs / 32u) > 4u) {
-                                        if (slot == 26u) bad_b26 = true; else bad_b23 = true;
+                                        if (slot == 26u) { bad_b26 = true; reject_a = static_cast<uint32_t>(off); }
+                                        else { bad_b23 = true; reject_b = static_cast<uint32_t>(off); }
                                         break;
                                     }
                                     const uint32_t nwords = intr->def.num_components * (bs / 32u);
@@ -606,14 +703,23 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                         const uint64_t woff = off + static_cast<uint64_t>(c) * 4u;
                                         if (slot == 26u) {
                                             const uint32_t bit = b26_word_bit(woff);
-                                            if (bit) b26_mask |= bit; else bad_b26 = true;
+                                            if (bit) b26_mask |= bit;
+                                            else if (!(c > 0u && nwords > 1u && b26_vec_pad_ok(woff))) {
+                                                bad_b26 = true; reject_a = static_cast<uint32_t>(woff);
+                                            }
                                         } else {
                                             const uint32_t bit = b23_word_bit(woff);
-                                            if (bit) b23_mask |= bit; else bad_b23 = true;
+                                            if (bit) b23_mask |= bit;
+                                            else if (!(c > 0u && nwords > 1u && b23_vec_pad_ok(woff))) {
+                                                bad_b23 = true; reject_b = static_cast<uint32_t>(woff);
+                                            }
                                         }
                                     }
                                 } else {
-                                    if (intr->def.bit_size != 32u) forbidden = true;
+                                    if (intr->def.bit_size != 32u) {
+                                        forbidden = true; reject_reason = "non_f32_load";
+                                        reject_a = slot; reject_b = intr->def.bit_size;
+                                    }
                                 }
                                 break;
                             }
@@ -622,7 +728,27 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                 if (!resolve_res_slot(intr->src[1].ssa, slot) ||
                                     slot != static_cast<uint32_t>(out_slot) ||
                                     intr->src[0].ssa->bit_size != 32u) {
-                                    forbidden = true;
+                                    forbidden = true; reject_reason = "bad_store_ssbo";
+                                    reject_a = slot; reject_b = intr->src[0].ssa->bit_size;
+                                }
+                                break;
+                            }
+                            case nir_intrinsic_load_global: {
+                                uint32_t slot = UINT32_MAX;
+                                if (!resolve_global_slot(resolve_global_slot, intr->src[0].ssa, slot, 0) ||
+                                    !is_allowed_data_read_slot(slot) || intr->def.bit_size != 32u) {
+                                    forbidden = true; reject_reason = "bad_load_global";
+                                    reject_a = slot; reject_b = intr->def.bit_size;
+                                }
+                                break;
+                            }
+                            case nir_intrinsic_store_global: {
+                                uint32_t slot = UINT32_MAX;
+                                if (!resolve_global_slot(resolve_global_slot, intr->src[1].ssa, slot, 0) ||
+                                    slot != static_cast<uint32_t>(out_slot) ||
+                                    intr->src[0].ssa->bit_size != 32u) {
+                                    forbidden = true; reject_reason = "bad_store_global";
+                                    reject_a = slot; reject_b = intr->src[0].ssa->bit_size;
                                 }
                                 break;
                             }
@@ -630,13 +756,11 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             case nir_intrinsic_ssbo_atomic_swap:
                             case nir_intrinsic_global_atomic:
                             case nir_intrinsic_global_atomic_swap:
-                            case nir_intrinsic_load_global:
-                            case nir_intrinsic_store_global:
                             case nir_intrinsic_image_load:
                             case nir_intrinsic_image_store:
                             case nir_intrinsic_bindless_image_load:
                             case nir_intrinsic_bindless_image_store:
-                                forbidden = true;
+                                forbidden = true; reject_reason = "atomic_or_image";
                                 break;
                             default:
                                 break;
@@ -691,11 +815,18 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                     for (unsigned i = 0u; i < oi.num_inputs; ++i) {
                         if (nir_alu_type_get_base_type(oi.input_types[i]) == nir_type_float) {
                             any_in_fp = true;
-                            if (alu->src[i].src.ssa->bit_size != 32u) forbidden = true;
+                            if (alu->src[i].src.ssa->bit_size != 32u) {
+                                forbidden = true; reject_reason = "non_f32_alu_in";
+                                reject_a = alu->op; reject_b = alu->src[i].src.ssa->bit_size;
+                            }
                         }
                     }
                     if (!out_fp && !any_in_fp) continue;
-                    if (out_fp && alu->def.bit_size != 32u) { forbidden = true; break; }
+                    if (out_fp && alu->def.bit_size != 32u) {
+                        forbidden = true; reject_reason = "non_f32_alu_out";
+                        reject_a = alu->op; reject_b = alu->def.bit_size;
+                        break;
+                    }
 
                     const bool is_clamp = mps_conv2d_hints_.clamp_instrs.count(instr) != 0u;
                     const bool is_relu  = mps_conv2d_hints_.relu_instrs.count(instr) != 0u;
@@ -709,9 +840,12 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                         case nir_op_fneu:
                             break;
                         case nir_op_fmul:
-                        case nir_op_ffma:
-                        case nir_op_fmad:
                             ++fmul_count;
+                            break;
+                        case nir_op_ffma:
+                        case nir_op_ffma_weak:
+                        case nir_op_fmad:
+                            ++fma_count;
                             break;
                         case nir_op_fmax:
                             if (is_clamp) ext_mask |= kExtClamp;
@@ -722,7 +856,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             else ext_mask |= kExtMin;
                             break;
                         default:
-                            forbidden = true;
+                            forbidden = true; reject_reason = "forbidden_fp_alu"; reject_a = alu->op;
                             break;
                     }
                     if (forbidden) break;
@@ -738,12 +872,21 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             if (forbidden) break;
         }
 
-        if (forbidden || fmul_count == 0u || bad_b26 || bad_b23) return;
-        if ((ext_mask & kExtOther) != 0u || (fconst_flags & (1u << 4)) != 0u) return;
+        if (forbidden) { log_prover("REJECT", reject_reason, reject_a, reject_b); return; }
+        if ((fmul_count + fma_count) == 0u) { log_prover("REJECT", "no_fmul_or_fma"); return; }
+        if (bad_b26) { log_prover("REJECT", "bad_b26", reject_a, b26_mask); return; }
+        if (bad_b23) { log_prover("REJECT", "bad_b23", reject_b, b23_mask); return; }
+        if ((ext_mask & kExtOther) != 0u || (fconst_flags & (1u << 4)) != 0u) {
+            log_prover("REJECT", "bad_ext_or_fconst", ext_mask, fconst_flags);
+            return;
+        }
 
         // 3. Require core buf26 fields: IC(+0), srcStrideX(+8), wtStrideIC(+16), outW/outH(+32), fastdiv_tiles(+144).
         constexpr uint32_t kB26Req = kB26_0 | kB26_8 | kB26_16 | kB26_32 | kB26_144;
-        if ((b26_mask & kB26Req) != kB26Req) return;
+        if ((b26_mask & kB26Req) != kB26Req) {
+            log_prover("REJECT", "missing_b26_req", b26_mask, kB26Req);
+            return;
+        }
 
         const bool reads_kh     = (b26_mask & kB26_44) != 0u;
         const bool reads_pad    = (b26_mask & kB26_64) != 0u;
@@ -758,25 +901,32 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                    (b26_mask & (kB26_24 | kB26_40 | kB26_48)) == (kB26_24 | kB26_40 | kB26_48)) {
             conv_kind = 3u; /* KxK strided */
         } else {
+            log_prover("REJECT", "conv_kind_unknown", b26_mask);
             return;
         }
 
         // 4. Verify buf23 offsets and classify epilogue 0..6 (fail-closed).
         uint8_t epilogue = 0u;
         if (sig_kind == 1) {
-            if ((b26_mask & kB26_12) == 0u || b23_mask != 0u) return;
-            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return;
+            if ((b26_mask & kB26_12) == 0u || b23_mask != 0u) {
+                log_prover("REJECT", "sig_a_b26_b23", b26_mask, b23_mask);
+                return;
+            }
+            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 1u) {
+                log_prover("REJECT", "sig_a_epilogue", ext_mask, fmul_count);
+                return;
+            }
             epilogue = 0u;
         } else if (sig_kind == 2) {
             constexpr uint32_t kReq23 = kB23_192 | kB23_272 | kB23_276 | kB23_280;
-            if (b23_mask != kReq23) return;
-            if (ext_mask == 0u && (fconst_flags & ~(1u << 0)) == 0u && fmul_count == 1u) {
+            if (b23_mask != kReq23) { log_prover("REJECT", "sig_b_b23", b23_mask, kReq23); return; }
+            if (ext_mask == 0u && (fconst_flags & ~(1u << 0)) == 0u && fmul_count <= 1u) {
                 epilogue = 1u;
-            } else if (ext_mask == kExtRelu && (fconst_flags & ~(1u << 0)) == 0u && fmul_count == 1u) {
+            } else if (ext_mask == kExtRelu && (fconst_flags & ~(1u << 0)) == 0u && fmul_count <= 1u) {
                 epilogue = 2u;
             } else if (ext_mask == kExtClamp &&
                        (fconst_flags & ~((1u << 0) | (1u << 1))) == 0u &&
-                       (fconst_flags & (1u << 1)) != 0u && fmul_count == 1u) {
+                       (fconst_flags & (1u << 1)) != 0u && fmul_count <= 1u) {
                 epilogue = 3u;
             } else if (ext_mask == (kExtMin | kExtTanh) &&
                        (fconst_flags & ~((1u << 0) | (1u << 2) | (1u << 3))) == 0u &&
@@ -784,19 +934,26 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                        fmul_count <= 4u) {
                 epilogue = 6u;
             } else {
+                log_prover("REJECT", "sig_b_epilogue", ext_mask, (fconst_flags << 8u) | (fmul_count & 0xffu));
                 return;
             }
         } else if (sig_kind == 3) {
             constexpr uint32_t kReq23 = kB23_192 | kB23_272 | kB23_276 | kB23_280 |
                                         kB23_352 | kB23_356 | kB23_360;
-            if (b23_mask != kReq23) return;
-            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return;
+            if (b23_mask != kReq23) { log_prover("REJECT", "sig_c_b23", b23_mask, kReq23); return; }
+            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 1u) {
+                log_prover("REJECT", "sig_c_epilogue", ext_mask, fmul_count);
+                return;
+            }
             epilogue = 4u;
         } else if (sig_kind == 4) {
             constexpr uint32_t kReq23 = kB23_32 | kB23_36 | kB23_40 |
                                         kB23_192 | kB23_272 | kB23_276 | kB23_280;
-            if (b23_mask != kReq23) return;
-            if (ext_mask != kExtRelu || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return;
+            if (b23_mask != kReq23) { log_prover("REJECT", "sig_d_b23", b23_mask, kReq23); return; }
+            if (ext_mask != kExtRelu || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 1u) {
+                log_prover("REJECT", "sig_d_epilogue", ext_mask, fmul_count);
+                return;
+            }
             epilogue = 5u;
         } else {
             return;
@@ -816,6 +973,9 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         meta_.mps_conv2d.bias_slot        = bias_slot;
         meta_.mps_conv2d.res_slot         = res_slot;
         meta_.mps_conv2d.buf23_min_bytes  = buf23_min_bytes;
+        log_prover("PROVED", "ok",
+                   (static_cast<uint32_t>(conv_kind) << 8u) | static_cast<uint32_t>(epilogue),
+                   (static_cast<uint32_t>(tile_n_shift) << 8u) | static_cast<uint32_t>(sig_kind));
     }
 
 void AirToNirLowerer::eliminate_redundant_u8_txf_casts() {
