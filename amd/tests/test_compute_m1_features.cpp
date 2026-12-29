@@ -2097,19 +2097,26 @@ test_shared_barrier_device_rw_promotion(const struct radeon_info &rad_info,
                    target_name, rw_on.disasm.c_str());
       return 1;
    }
+   if (rw_on.disasm.find("scope:SCOPE_DEV") == std::string::npos) {
+      std::fprintf(stderr, "FAIL(%s): promoted RW aliasing buffer missing scope:SCOPE_DEV:\n%s\n",
+                   target_name, rw_on.disasm.c_str());
+      return 1;
+   }
    if (rw_off.disasm.find("s_wait_storecnt imm:0") != std::string::npos ||
-       rw_off.disasm.find("global_inv") != std::string::npos) {
+       rw_off.disasm.find("global_inv") != std::string::npos ||
+       rw_off.disasm.find("scope:SCOPE_DEV") != std::string::npos) {
       std::fprintf(stderr, "FAIL(%s): kill-switch did not disable promotion:\n%s\n",
                    target_name, rw_off.disasm.c_str());
       return 1;
    }
    if (ro_wo.disasm.find("s_wait_storecnt imm:0") != std::string::npos ||
-       ro_wo.disasm.find("global_inv") != std::string::npos) {
+       ro_wo.disasm.find("global_inv") != std::string::npos ||
+       ro_wo.disasm.find("scope:SCOPE_DEV") != std::string::npos) {
       std::fprintf(stderr, "FAIL(%s): distinct RO/WO buffers were over-promoted:\n%s\n",
                    target_name, ro_wo.disasm.c_str());
       return 1;
    }
-   std::printf("PASS(%s): shared_barrier_device_rw_promotion (RW promoted, kill-switch & RO/WO clean)\n",
+   std::printf("PASS(%s): shared_barrier_device_rw_promotion (RW promoted + SCOPE_DEV, kill-switch & RO/WO clean)\n",
                target_name);
    return 0;
 }

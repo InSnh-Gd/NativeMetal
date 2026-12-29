@@ -524,21 +524,32 @@ ssbo_buf_key(nir_def *buf, uint64_t *out_key)
    return false;
 }
 
-/* Some compute kernels (e.g. device-buffer reductions/sorts written for unified caches)
- * synchronize cross-wave device buffer writes with threadgroup_barrier(mem_flags::mem_threadgroup).
- * On GFX12 WGPs, s_barrier alone leaves peer CU GL0 caches stale. Promote workgroup-scope
- * shared-only barriers to include device memory only when a shader reads and writes the same
- * SSBO (or aliases global memory) across a workgroup barrier. */
+/* On GFX12 WGPs, waves of one workgroup can execute across both CUs (which have separate GL0
+ * caches). ACO lowers workgroup p_barrier to s_wait_storecnt + s_barrier without global_inv,
+ * so non-coherent (SCOPE_CU) loads/stores on an aliasing RW device buffer read stale peer-CU
+ * GL0 lines even after a device barrier. In addition, some compute reductions/sorts written for
+ * unified caches synchronize cross-wave device RW buffers with threadgroup_barrier(mem_threadgroup).
+ *
+ * Promote workgroup-scope shared-only barriers (guarded by GARNET_BARRIER_SHARED_PROMOTE_DEVICE=0)
+ * and mark ONLY the aliasing RW SSBO/global loads & stores with ACCESS_COHERENT (SCOPE_DEV -> GL2)
+ * across any workgroup barrier touching device memory. Distinct RO/WO buffers remain GL0-cached. */
 void
 promote_shared_barriers_for_device_rw(nir_shader *nir)
 {
-   if (!gm_mesa_opt_env_enabled("GARNET_BARRIER_SHARED_PROMOTE_DEVICE",
-                                "GARNET_NO_BARRIER_SHARED_PROMOTE_DEVICE"))
-      return;
+   const bool promote_shared = gm_mesa_opt_env_enabled("GARNET_BARRIER_SHARED_PROMOTE_DEVICE",
+                                                       "GARNET_NO_BARRIER_SHARED_PROMOTE_DEVICE");
 
-   std::vector<nir_intrinsic_instr *> barriers;
+   struct MemOp {
+      nir_intrinsic_instr *intr;
+      bool has_key;
+      uint64_t key;
+   };
+
+   std::vector<nir_intrinsic_instr *> shared_barriers;
+   bool has_device_barrier = false;
    std::vector<uint64_t> written_slots;
    std::vector<uint64_t> read_slots;
+   std::vector<MemOp> mem_ops;
    bool unknown_write = false;
    bool unknown_read = false;
    bool any_write = false;
@@ -550,6 +561,12 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
             return;
       v.push_back(k);
    };
+   auto contains = [](const std::vector<uint64_t> &v, uint64_t k) -> bool {
+      for (uint64_t x : v)
+         if (x == k)
+            return true;
+      return false;
+   };
 
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
@@ -560,37 +577,65 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
             switch (intr->intrinsic) {
             case nir_intrinsic_barrier: {
                const nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
-               if (nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP &&
-                   (modes & nir_var_mem_shared) &&
-                   !(modes & (nir_var_mem_ssbo | nir_var_mem_global))) {
-                  barriers.push_back(intr);
+               if (nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP) {
+                  if (modes & (nir_var_mem_ssbo | nir_var_mem_global))
+                     has_device_barrier = true;
+                  else if (modes & nir_var_mem_shared)
+                     shared_barriers.push_back(intr);
                }
                break;
             }
             case nir_intrinsic_store_ssbo: {
                any_write = true;
                uint64_t k = 0u;
-               if (ssbo_buf_key(intr->src[1].ssa, &k))
+               const bool ok = ssbo_buf_key(intr->src[1].ssa, &k);
+               if (ok)
                   add_unique(written_slots, k);
                else
                   unknown_write = true;
+               mem_ops.push_back({intr, ok, k});
                break;
             }
             case nir_intrinsic_load_ssbo: {
                any_read = true;
                uint64_t k = 0u;
-               if (ssbo_buf_key(intr->src[0].ssa, &k))
+               const bool ok = ssbo_buf_key(intr->src[0].ssa, &k);
+               if (ok)
                   add_unique(read_slots, k);
                else
                   unknown_read = true;
+               mem_ops.push_back({intr, ok, k});
+               break;
+            }
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap: {
+               any_write = true;
+               any_read = true;
+               uint64_t k = 0u;
+               if (ssbo_buf_key(intr->src[0].ssa, &k)) {
+                  add_unique(written_slots, k);
+                  add_unique(read_slots, k);
+               } else {
+                  unknown_write = true;
+                  unknown_read = true;
+               }
                break;
             }
             case nir_intrinsic_store_global:
                any_write = true;
                unknown_write = true;
+               mem_ops.push_back({intr, false, 0u});
                break;
             case nir_intrinsic_load_global:
                any_read = true;
+               unknown_read = true;
+               mem_ops.push_back({intr, false, 0u});
+               break;
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+               any_write = true;
+               any_read = true;
+               unknown_write = true;
                unknown_read = true;
                break;
             default:
@@ -600,35 +645,41 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
       }
    }
 
-   if (barriers.empty() || !any_write || !any_read)
+   const bool need_shared_promote = promote_shared && !shared_barriers.empty();
+   if ((!need_shared_promote && !has_device_barrier) || !any_write || !any_read)
       return;
 
-   bool alias = unknown_write || unknown_read;
-   if (!alias) {
+   const bool alias_all = unknown_write || unknown_read;
+   std::vector<uint64_t> alias_slots;
+   if (!alias_all) {
       for (uint64_t wk : written_slots) {
-         for (uint64_t rk : read_slots) {
-            if (wk == rk) {
-               alias = true;
-               break;
-            }
-         }
-         if (alias)
-            break;
+         if (contains(read_slots, wk))
+            add_unique(alias_slots, wk);
       }
    }
-   if (!alias)
+   if (!alias_all && alias_slots.empty())
       return;
 
-   for (nir_intrinsic_instr *b : barriers) {
-      nir_intrinsic_set_memory_modes(
-          b, static_cast<nir_variable_mode>(nir_intrinsic_memory_modes(b) |
-                                            nir_var_mem_ssbo | nir_var_mem_global));
-      nir_intrinsic_set_memory_semantics(
-          b, static_cast<nir_memory_semantics>(nir_intrinsic_memory_semantics(b) |
-                                               NIR_MEMORY_ACQ_REL));
-      const mesa_scope ms = nir_intrinsic_memory_scope(b);
-      if (ms == SCOPE_NONE || ms == SCOPE_INVOCATION || ms == SCOPE_SUBGROUP)
-         nir_intrinsic_set_memory_scope(b, SCOPE_WORKGROUP);
+   if (need_shared_promote) {
+      for (nir_intrinsic_instr *b : shared_barriers) {
+         nir_intrinsic_set_memory_modes(
+             b, static_cast<nir_variable_mode>(nir_intrinsic_memory_modes(b) |
+                                               nir_var_mem_ssbo | nir_var_mem_global));
+         nir_intrinsic_set_memory_semantics(
+             b, static_cast<nir_memory_semantics>(nir_intrinsic_memory_semantics(b) |
+                                                  NIR_MEMORY_ACQ_REL));
+         const mesa_scope ms = nir_intrinsic_memory_scope(b);
+         if (ms == SCOPE_NONE || ms == SCOPE_INVOCATION || ms == SCOPE_SUBGROUP)
+            nir_intrinsic_set_memory_scope(b, SCOPE_WORKGROUP);
+      }
+   }
+
+   for (const MemOp &op : mem_ops) {
+      if (alias_all || (op.has_key && contains(alias_slots, op.key))) {
+         const auto acc = static_cast<enum gl_access_qualifier>(
+             nir_intrinsic_access(op.intr) | ACCESS_COHERENT);
+         nir_intrinsic_set_access(op.intr, acc);
+      }
    }
 }
 
