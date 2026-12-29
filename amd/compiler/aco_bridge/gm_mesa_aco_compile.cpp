@@ -550,11 +550,11 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
    bool has_device_barrier = false;
    std::vector<uint64_t> written_slots;
    std::vector<uint64_t> read_slots;
+   std::vector<uint64_t> atomic_slots;
    std::vector<MemOp> mem_ops;
    bool unknown_write = false;
    bool unknown_read = false;
-   bool any_write = false;
-   bool any_read = false;
+   bool unknown_atomic = false;
 
    auto add_unique = [](std::vector<uint64_t> &v, uint64_t k) {
       for (uint64_t x : v)
@@ -587,7 +587,6 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
                break;
             }
             case nir_intrinsic_store_ssbo: {
-               any_write = true;
                uint64_t k = 0u;
                const bool ok = ssbo_buf_key(intr->src[1].ssa, &k);
                if (ok)
@@ -598,7 +597,6 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
                break;
             }
             case nir_intrinsic_load_ssbo: {
-               any_read = true;
                uint64_t k = 0u;
                const bool ok = ssbo_buf_key(intr->src[0].ssa, &k);
                if (ok)
@@ -610,34 +608,24 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
             }
             case nir_intrinsic_ssbo_atomic:
             case nir_intrinsic_ssbo_atomic_swap: {
-               any_write = true;
-               any_read = true;
                uint64_t k = 0u;
-               if (ssbo_buf_key(intr->src[0].ssa, &k)) {
-                  add_unique(written_slots, k);
-                  add_unique(read_slots, k);
-               } else {
-                  unknown_write = true;
-                  unknown_read = true;
-               }
+               if (ssbo_buf_key(intr->src[0].ssa, &k))
+                  add_unique(atomic_slots, k);
+               else
+                  unknown_atomic = true;
                break;
             }
             case nir_intrinsic_store_global:
-               any_write = true;
                unknown_write = true;
                mem_ops.push_back({intr, false, 0u});
                break;
             case nir_intrinsic_load_global:
-               any_read = true;
                unknown_read = true;
                mem_ops.push_back({intr, false, 0u});
                break;
             case nir_intrinsic_global_atomic:
             case nir_intrinsic_global_atomic_swap:
-               any_write = true;
-               any_read = true;
-               unknown_write = true;
-               unknown_read = true;
+               unknown_atomic = true;
                break;
             default:
                break;
@@ -647,15 +635,27 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
    }
 
    const bool need_shared_promote = promote_shared && !shared_barriers.empty();
-   if ((!need_shared_promote && !has_device_barrier) || !any_write || !any_read)
+   const bool has_non_atomic_write = !written_slots.empty() || unknown_write;
+   const bool has_non_atomic_read = !read_slots.empty() || unknown_read;
+   const bool has_any_write = has_non_atomic_write || !atomic_slots.empty() || unknown_atomic;
+   const bool has_any_read = has_non_atomic_read || !atomic_slots.empty() || unknown_atomic;
+   /* Pure atomic-only slots execute directly in GL2 without GL0 aliasing; only promote
+    * when a non-atomic load/store aliases a write or atomic on the same slot (or unknown VA). */
+   if ((!need_shared_promote && !has_device_barrier) ||
+       (!has_non_atomic_write && !has_non_atomic_read) || !has_any_write || !has_any_read)
       return;
 
-   const bool alias_all = unknown_write || unknown_read;
+   const bool alias_all = (unknown_write && has_any_read) || (unknown_read && has_any_write) ||
+                          (unknown_atomic && (has_non_atomic_write || has_non_atomic_read));
    std::vector<uint64_t> alias_slots;
    if (!alias_all) {
       for (uint64_t wk : written_slots) {
-         if (contains(read_slots, wk))
+         if (contains(read_slots, wk) || contains(atomic_slots, wk))
             add_unique(alias_slots, wk);
+      }
+      for (uint64_t rk : read_slots) {
+         if (contains(atomic_slots, rk))
+            add_unique(alias_slots, rk);
       }
    }
    if (!alias_all && alias_slots.empty())
@@ -1299,13 +1299,11 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    nir_lower_subgroups_options subgroup_opts = gm_mesa_default_subgroup_opts(wave_size);
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
    NIR_PASS(_, nir, nir_opt_uniform_subgroup, &subgroup_opts);
-   /* Fold constants exposed by subgroup lowering before idiv/mod strength reduction. */
+   /* Fold constants exposed by subgroup lowering before loop unroll & shared promotion.
+    * Defer nir_lower_idiv until after loop unroll / algebraic folding (matching RADV
+    * radv_shader.c) so divisors that simplify to constants use shifts/magic-mul instead
+    * of general-divisor software expansion. */
    NIR_PASS(_, nir, nir_opt_constant_folding);
-
-   NIR_PASS(_, nir, nir_opt_idiv_const, 8);
-   nir_lower_idiv_options idiv_opts = {};
-   idiv_opts.allow_fp16 = true;
-   NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
    const bool allow_vectorize =
        gm_mesa_opt_env_enabled("GARNET_OPT_VECTORIZE", "GARNET_NO_OPT_VECTORIZE");
    enum amd_gfx_level gfx_level = rad_info->gfx_level;
@@ -1363,6 +1361,10 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          NIR_PASS(_, nir, nir_opt_constant_folding);
       }
    }
+
+   /* Strength-reduce constant divisors (including those exposed by loop unrolling and
+    * subgroup lowering) before typed-shared-to-subgroup promotion. */
+   NIR_PASS(_, nir, nir_opt_idiv_const, 8);
 
    /* Promote typed nir_var_mem_shared arrays to subgroup shuffles (DPP row_share) when
     * workgroup_size is statically known (matches RADV radv_shader.c:858-875).
@@ -1485,6 +1487,14 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       result.uses_stage_table = true;
       nir_validate_shader(nir, "gm_mesa_compile_compute_nir: post-dynamic-wg");
    }
+
+   /* Lower integer division/modulo after loop unroll, shared-to-subgroup, and dynamic-wg
+    * lowering (matching RADV radv_shader.c right before ac_nir_lower_intrinsics_to_args). */
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_idiv_const, 8);
+   nir_lower_idiv_options idiv_opts = {};
+   idiv_opts.allow_fp16 = true;
+   NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
 
    const unsigned wg_size =
        nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];

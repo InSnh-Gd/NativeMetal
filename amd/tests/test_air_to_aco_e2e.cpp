@@ -513,6 +513,10 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
         {"bf16_convert_kernel", 64u, false, false, false, "s_endpgm"},
         {"wide_vec64_phi_spill_kernel", 64u, false, false, false, "s_endpgm"},
         {"agx3_yield_kernel", 64u, false, false, false, "s_endpgm"},
+        {"struct_align_copy_kernel", 64u, false, false, false, "s_endpgm"},
+        {"packed_struct_align1_kernel", 64u, false, false, false, "s_endpgm"},
+        {"memset_word_kernel", 64u, false, false, false, "s_endpgm"},
+        {"atan2_fast_pow_kernel", 64u, false, false, false, "s_endpgm"},
         {"texture_feedback", 64u, false, false, false, "tfe"},
     };
 
@@ -739,6 +743,78 @@ static int run_air_e2e_for_family(const std::vector<uint8_t> &mtlb_bytes,
             std::fprintf(stderr, "FAIL: %s/%s disasm missing '%s':\n%s\n",
                          family_name, kc.name, kc.expected_isa_substr, compiled.disasm.c_str());
             return 1;
+        }
+        if (std::strcmp(kc.name, "struct_align_copy_kernel") == 0) {
+            const bool has_byte_rw =
+                compiled.disasm.find("global_load_u8") != std::string::npos ||
+                compiled.disasm.find("global_load_ubyte") != std::string::npos ||
+                compiled.disasm.find("global_store_b8") != std::string::npos ||
+                compiled.disasm.find("global_store_byte") != std::string::npos;
+            const bool has_wide_rw =
+                (compiled.disasm.find("global_load_b128") != std::string::npos ||
+                 compiled.disasm.find("global_load_dwordx4") != std::string::npos ||
+                 compiled.disasm.find("global_load_b32") != std::string::npos ||
+                 compiled.disasm.find("global_load_dword") != std::string::npos) &&
+                (compiled.disasm.find("global_store_b128") != std::string::npos ||
+                 compiled.disasm.find("global_store_dwordx4") != std::string::npos ||
+                 compiled.disasm.find("global_store_b32") != std::string::npos ||
+                 compiled.disasm.find("global_store_dword") != std::string::npos);
+            if (has_byte_rw || !has_wide_rw) {
+                std::fprintf(stderr,
+                             "FAIL: %s/struct_align_copy_kernel shattered aligned struct into byte ops:\n%s\n",
+                             family_name, compiled.disasm.c_str());
+                return 1;
+            }
+        }
+        if (std::strcmp(kc.name, "packed_struct_align1_kernel") == 0) {
+            const bool has_byte_load =
+                compiled.disasm.find("global_load_u8") != std::string::npos ||
+                compiled.disasm.find("global_load_ubyte") != std::string::npos;
+            const bool has_byte_store =
+                compiled.disasm.find("global_store_b8") != std::string::npos ||
+                compiled.disasm.find("global_store_byte") != std::string::npos;
+            const bool over_aligned_32 =
+                compiled.disasm.find("global_load_b32") != std::string::npos ||
+                compiled.disasm.find("global_load_dword") != std::string::npos ||
+                compiled.disasm.find("global_store_b32") != std::string::npos ||
+                compiled.disasm.find("global_store_dword") != std::string::npos;
+            if (!has_byte_load || !has_byte_store || over_aligned_32) {
+                std::fprintf(stderr,
+                             "FAIL: %s/packed_struct_align1_kernel did not preserve align=1 packed access:\n%s\n",
+                             family_name, compiled.disasm.c_str());
+                return 1;
+            }
+        }
+        if (std::strcmp(kc.name, "memset_word_kernel") == 0) {
+            const bool has_byte_store =
+                compiled.disasm.find("global_store_b8") != std::string::npos ||
+                compiled.disasm.find("global_store_byte") != std::string::npos;
+            const bool has_wide_store =
+                compiled.disasm.find("global_store_b128") != std::string::npos ||
+                compiled.disasm.find("global_store_dwordx4") != std::string::npos ||
+                compiled.disasm.find("global_store_b32") != std::string::npos ||
+                compiled.disasm.find("global_store_dword") != std::string::npos;
+            if (has_byte_store || !has_wide_store) {
+                std::fprintf(stderr,
+                             "FAIL: %s/memset_word_kernel emitted byte stores instead of 32/128-bit stores:\n%s\n",
+                             family_name, compiled.disasm.c_str());
+                return 1;
+            }
+        }
+        if (std::strcmp(kc.name, "atan2_fast_pow_kernel") == 0) {
+            unsigned rcp_cnt = 0;
+            size_t pos = 0;
+            while ((pos = compiled.disasm.find("v_rcp_f32", pos)) != std::string::npos) {
+                ++rcp_cnt;
+                pos += 9;
+            }
+            const bool has_trunc = compiled.disasm.find("v_trunc_f32") != std::string::npos;
+            if (rcp_cnt != 1u || has_trunc) {
+                std::fprintf(stderr,
+                             "FAIL: %s/atan2_fast_pow_kernel expected 1 v_rcp_f32 and 0 v_trunc_f32, got rcp=%u trunc=%d:\n%s\n",
+                             family_name, rcp_cnt, has_trunc ? 1 : 0, compiled.disasm.c_str());
+                return 1;
+            }
         }
         if ((std::strcmp(kc.name, "simd_fill_default_width_kernel") == 0 ||
              std::strcmp(kc.name, "simd_fill_u32_kernel") == 0 ||
@@ -2365,7 +2441,54 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
             }
         }
 
-        std::printf("PASS [%s SSBO vec/offset + post-NIR buffer masks + pre-desc unroll + flip-if + uniform-atomic]: ALL OK\n",
+        // 7h. Post-unroll nir_opt_idiv_const: an integer division whose divisor only
+        //     becomes constant AFTER bounded loop unrolling must strength-reduce to
+        //     shift / magic-mul rather than prematurely expanding via nir_lower_idiv.
+        {
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "post_unroll_idiv_const");
+            b.shader->info.internal = false;
+            b.shader->info.workgroup_size[0] = 64;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+            nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *src = make_res(b, 0u);
+            nir_def *dst = make_res(b, 1u);
+            nir_def *x = nir_load_ssbo(&b, 1, 32, src, nir_ishl_imm(&b, gid, 2), .align_mul = 4);
+            nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+            nir_variable *sum = nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
+            nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+            nir_store_var(&b, sum, nir_imm_int(&b, 0), 1);
+            nir_loop *loop = nir_push_loop(&b);
+            nir_def *i_cur = nir_load_var(&b, iv);
+            nir_if *br_if = nir_push_if(&b, nir_uge_imm(&b, i_cur, 2));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, br_if);
+            nir_def *divisor = nir_iadd_imm(&b, i_cur, 3);
+            nir_def *q = nir_udiv(&b, x, divisor);
+            nir_store_var(&b, sum, nir_iadd(&b, nir_load_var(&b, sum), q), 1);
+            nir_store_var(&b, iv, nir_iadd_imm(&b, i_cur, 1), 1);
+            nir_pop_loop(&b, loop);
+            nir_store_ssbo(&b, nir_load_var(&b, sum), dst, nir_ishl_imm(&b, gid, 2),
+                           .write_mask = 1, .align_mul = 4);
+
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = true;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+            ralloc_free(b.shader);
+            const bool has_soft_idiv =
+                res.disasm.find("v_rcp_f32") != std::string::npos ||
+                res.disasm.find("v_cvt_f32_u32") != std::string::npos;
+            if (!res.ok || has_soft_idiv) {
+                std::fprintf(stderr,
+                             "FAIL: %s post-unroll idiv_const fell back to software idiv (ok=%d):\n%s\n",
+                             family_name, res.ok, res.disasm.c_str());
+                return 1;
+            }
+        }
+
+        std::printf("PASS [%s SSBO vec/offset + post-NIR buffer masks + pre-desc unroll + flip-if + uniform-atomic + post-unroll idiv]: ALL OK\n",
                     family_name);
     }
 
@@ -2420,7 +2543,9 @@ int main(int argc, char **argv) {
     const std::vector<uint8_t> mtlb_bytes = build_mtlb_archive(
         {"vec_add_kernel", "loop_accum_kernel", "simd_ballot_kernel", "texture_feedback",
          "simd_fill_default_width_kernel", "simd_fill_u32_kernel", "simd_fill_v4f16_kernel",
-         "bf16_convert_kernel", "wide_vec64_phi_spill_kernel", "agx3_yield_kernel"}, raw_bc);
+         "bf16_convert_kernel", "wide_vec64_phi_spill_kernel", "agx3_yield_kernel",
+         "struct_align_copy_kernel", "packed_struct_align1_kernel", "memset_word_kernel",
+         "atan2_fast_pow_kernel"}, raw_bc);
 
     glsl_type_singleton_init_or_ref();
 

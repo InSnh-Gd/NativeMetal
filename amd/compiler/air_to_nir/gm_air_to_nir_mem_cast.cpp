@@ -681,7 +681,16 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             out = make_zero_val(res_tid);
             return true;
         }
-        // Handle struct & small array load by decomposing into element loads
+        // Handle struct & small array load by decomposing into element loads, propagating
+        // exact power-of-2 sub-alignment from the parent load so naturally aligned fields
+        // keep 32-bit/128-bit memory ops while explicitly unaligned/packed loads stay align 1.
+        auto agg_elem_align = [&](uint32_t agg_tid, uint32_t byte_off) -> uint32_t {
+            const uint32_t raw_base = align ? align : cur_mod_->type_align_bytes(agg_tid);
+            const uint32_t base_pow2 = raw_base ? (raw_base & (~raw_base + 1u)) : 1u;
+            if (byte_off == 0u) return base_pow2;
+            const uint32_t off_pow2 = byte_off & (~byte_off + 1u);
+            return std::min(base_pow2, off_pow2);
+        };
         if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Struct) {
             out.is_agg = true;
             const AirType &st = cur_mod_->types[res_tid];
@@ -694,7 +703,8 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                     fp.byte_offset = gep_add_const_offset(&b_, fp.byte_offset, static_cast<int64_t>(foff), nuw_ok);
                 }
                 AirVal fv;
-                if (!lower_load(fp, st.fields[fi], 1, fv, 0u, extra_access)) return false;
+                const uint32_t falign = agg_elem_align(res_tid, foff);
+                if (!lower_load(fp, st.fields[fi], falign, fv, 0u, extra_access)) return false;
                 out.agg.push_back(std::move(fv));
             }
             return true;
@@ -711,12 +721,14 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                                 ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count); ++ei) {
                 PointerRef ep = ptr;
-                if (ei * stride > 0) {
+                const uint32_t eoff = ei * stride;
+                if (eoff > 0) {
                     ep.byte_offset = gep_add_const_offset(
-                        &b_, ep.byte_offset, static_cast<int64_t>(ei * stride), nuw_ok);
+                        &b_, ep.byte_offset, static_cast<int64_t>(eoff), nuw_ok);
                 }
                 AirVal ev;
-                if (!lower_load(ep, at.elem_type, 1, ev, 0u, extra_access)) return false;
+                const uint32_t ealign = agg_elem_align(res_tid, eoff);
+                if (!lower_load(ep, at.elem_type, ealign, ev, 0u, extra_access)) return false;
                 out.agg.push_back(std::move(ev));
             }
             return true;
@@ -1547,6 +1559,13 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             if (nif) nir_pop_if(&b_, nif);
             return true;
         }
+        auto agg_store_align = [&](uint32_t agg_tid, uint32_t byte_off) -> uint32_t {
+            const uint32_t raw_base = align ? align : cur_mod_->type_align_bytes(agg_tid);
+            const uint32_t base_pow2 = raw_base ? (raw_base & (~raw_base + 1u)) : 1u;
+            if (byte_off == 0u) return base_pow2;
+            const uint32_t off_pow2 = byte_off & (~byte_off + 1u);
+            return std::min(base_pow2, off_pow2);
+        };
         if (val.is_agg && val.type_id < cur_mod_->types.size() && cur_mod_->types[val.type_id].kind == TypeKind::Struct) {
             const AirType &st = cur_mod_->types[val.type_id];
             const bool nuw_ok = ptr.byte_offset_unsigned ||
@@ -1557,7 +1576,8 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                 if (foff > 0) {
                     fp.byte_offset = gep_add_const_offset(&b_, fp.byte_offset, static_cast<int64_t>(foff), nuw_ok);
                 }
-                if (!lower_store(fp, val.agg[fi], 1, extra_access)) return false;
+                const uint32_t falign = agg_store_align(val.type_id, foff);
+                if (!lower_store(fp, val.agg[fi], falign, extra_access)) return false;
             }
             return true;
         }
@@ -1571,11 +1591,13 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
                                 ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count) && ei < val.agg.size(); ++ei) {
                 PointerRef ep = ptr;
-                if (ei * stride > 0) {
+                const uint32_t eoff = ei * stride;
+                if (eoff > 0) {
                     ep.byte_offset = gep_add_const_offset(
-                        &b_, ep.byte_offset, static_cast<int64_t>(ei * stride), nuw_ok);
+                        &b_, ep.byte_offset, static_cast<int64_t>(eoff), nuw_ok);
                 }
-                if (!lower_store(ep, val.agg[ei], 1, extra_access)) return false;
+                const uint32_t ealign = agg_store_align(val.type_id, eoff);
+                if (!lower_store(ep, val.agg[ei], ealign, extra_access)) return false;
             }
             return true;
         }

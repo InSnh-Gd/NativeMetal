@@ -267,9 +267,59 @@ entry:
   ret void
 }
 
+%struct.Keypoint4 = type { float, float, float, float }
+%struct.PackedByteFloat = type <{ i8, float }>
+
+define void @struct_align_copy_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %pi = getelementptr inbounds %struct.Keypoint4, ptr addrspace(1) %in, i32 %tid
+  %s = load %struct.Keypoint4, ptr addrspace(1) %pi, align 4
+  %po = getelementptr inbounds %struct.Keypoint4, ptr addrspace(1) %out, i32 %tid
+  store %struct.Keypoint4 %s, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+define void @packed_struct_align1_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %pi = getelementptr inbounds %struct.PackedByteFloat, ptr addrspace(1) %in, i32 %tid
+  %s = load %struct.PackedByteFloat, ptr addrspace(1) %pi, align 1
+  %po = getelementptr inbounds %struct.PackedByteFloat, ptr addrspace(1) %out, i32 %tid
+  store %struct.PackedByteFloat %s, ptr addrspace(1) %po, align 1
+  ret void
+}
+
+declare void @llvm.memset.p1.i64(ptr addrspace(1) nocapture writeonly, i8, i64, i1 immarg)
+
+define void @memset_word_kernel(ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %off = shl i32 %tid, 4
+  %po = getelementptr inbounds i8, ptr addrspace(1) %out, i32 %off
+  call void @llvm.memset.p1.i64(ptr addrspace(1) align 4 %po, i8 0, i64 16, i1 false)
+  ret void
+}
+
+declare float @air.fast_atan2.f32(float, float)
+declare float @air.fast_pow.f32(float, float)
+
+define void @atan2_fast_pow_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid) local_unnamed_addr {
+entry:
+  %idx = shl i32 %tid, 1
+  %px = getelementptr inbounds float, ptr addrspace(1) %in, i32 %idx
+  %x = load float, ptr addrspace(1) %px, align 4
+  %idx1 = or i32 %idx, 1
+  %py = getelementptr inbounds float, ptr addrspace(1) %in, i32 %idx1
+  %y = load float, ptr addrspace(1) %py, align 4
+  %ang = call float @air.fast_atan2.f32(float %y, float %x)
+  %pw = call float @air.fast_pow.f32(float %x, float %y)
+  %sum = fadd float %ang, %pw
+  %po = getelementptr inbounds float, ptr addrspace(1) %out, i32 %tid
+  store float %sum, ptr addrspace(1) %po, align 4
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90, !100}
+!air.kernel = !{!10, !20, !30, !40, !50, !60, !70, !80, !90, !100, !110, !120, !130, !140}
 
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
@@ -349,3 +399,18 @@ entry:
 
 ; agx3_yield_kernel metadata
 !100 = !{ptr @agx3_yield_kernel, !11, !91, !17}
+
+; struct_align_copy_kernel metadata
+!110 = !{ptr @struct_align_copy_kernel, !11, !91, !17}
+
+; packed_struct_align1_kernel metadata
+!120 = !{ptr @packed_struct_align1_kernel, !11, !91, !17}
+
+; memset_word_kernel metadata
+!130 = !{ptr @memset_word_kernel, !11, !131, !17}
+!131 = !{!132, !133}
+!132 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"out"}
+!133 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+
+; atan2_fast_pow_kernel metadata
+!140 = !{ptr @atan2_fast_pow_kernel, !11, !91, !17}

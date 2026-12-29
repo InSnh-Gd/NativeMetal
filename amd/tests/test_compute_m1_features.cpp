@@ -2120,7 +2120,79 @@ test_shared_barrier_device_rw_promotion(const struct radeon_info &rad_info,
                    target_name, ro_wo.disasm.c_str());
       return 1;
    }
-   std::printf("PASS(%s): shared_barrier_device_rw_promotion (RW promoted + SCOPE_DEV, kill-switch & RO/WO clean)\n",
+
+   /* Distinct RO/WO slots + an independent pure-atomic counter slot must NOT promote
+    * inner mem_threadgroup barriers or downgrade RO/WO loads/stores to SCOPE_DEV,
+    * whereas an atomic + non-atomic read on the SAME slot MUST promote & mark SCOPE_DEV. */
+   auto compile_atomic_case = [&](bool atomic_same_as_read, gm_aco_compiled_shader &out) -> bool {
+      unsetenv("GARNET_BARRIER_SHARED_PROMOTE_DEVICE");
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts,
+                                                     "shared_bar_atomic_%s_%d",
+                                                     target_name, atomic_same_as_read ? 1 : 0);
+      b.shader->info.workgroup_size[0] = 256u;
+      b.shader->info.workgroup_size[1] = 1u;
+      b.shader->info.workgroup_size[2] = 1u;
+      b.shader->info.shared_size = 0u;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off = nir_ishl_imm(&b, gid, 2);
+      struct _nir_vulkan_resource_index_indices ri_idx = {};
+      ri_idx.desc_set = 0u;
+      ri_idx.binding = 0u;
+      nir_def *buf_ro = _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), ri_idx);
+      nir_def *buf_wo = _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 1), ri_idx);
+      nir_def *buf_at = _nir_build_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 2), ri_idx);
+
+      nir_def *old = nir_ssbo_atomic(&b, 32, buf_at, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                     .atomic_op = nir_atomic_op_iadd);
+
+      struct _nir_barrier_indices b_idx = {};
+      b_idx.execution_scope = SCOPE_WORKGROUP;
+      b_idx.memory_scope = SCOPE_WORKGROUP;
+      b_idx.memory_semantics = NIR_MEMORY_ACQ_REL;
+      b_idx.memory_modes = nir_var_mem_shared;
+      _nir_build_barrier(&b, b_idx);
+
+      struct _nir_load_ssbo_indices l_idx = {};
+      l_idx.align_mul = 4u;
+      nir_def *val = _nir_build_load_ssbo(&b, 1, 32, atomic_same_as_read ? buf_at : buf_ro, off, l_idx);
+      struct _nir_store_ssbo_indices s_idx = {};
+      s_idx.write_mask = 0x1u;
+      s_idx.align_mul = 4u;
+      _nir_build_store_ssbo(&b, nir_iadd(&b, val, old), buf_wo, off, s_idx);
+
+      gm_aco_compute_compile_options opts = {};
+      opts.family = rad_info.family;
+      opts.record_asm = true;
+      out = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, opts);
+      ralloc_free(b.shader);
+      return out.ok;
+   };
+
+   gm_aco_compiled_shader atomic_distinct, atomic_aliasing;
+   if (!compile_atomic_case(false, atomic_distinct) || !compile_atomic_case(true, atomic_aliasing)) {
+      std::fprintf(stderr, "FAIL(%s): shared_barrier_atomic compile failed\n", target_name);
+      return 1;
+   }
+   if (atomic_distinct.disasm.find("s_wait_storecnt imm:0") != std::string::npos ||
+       atomic_distinct.disasm.find("global_inv") != std::string::npos ||
+       has_dev_scope(atomic_distinct.disasm)) {
+      std::fprintf(stderr, "FAIL(%s): pure atomic counter slot over-promoted shared barrier:\n%s\n",
+                   target_name, atomic_distinct.disasm.c_str());
+      return 1;
+   }
+   const size_t at_bar = atomic_aliasing.disasm.find("s_barrier_signal");
+   const size_t at_lcnt = atomic_aliasing.disasm.find("s_wait_loadcnt imm:0");
+   const bool at_waited =
+       (atomic_aliasing.disasm.find("s_wait_storecnt imm:0") != std::string::npos) ||
+       (atomic_aliasing.disasm.find("global_inv") != std::string::npos) ||
+       (at_bar != std::string::npos && at_lcnt != std::string::npos && at_lcnt < at_bar);
+   if (!at_waited || !has_dev_scope(atomic_aliasing.disasm)) {
+      std::fprintf(stderr, "FAIL(%s): same-slot atomic+load missing promoted barrier or SCOPE_DEV:\n%s\n",
+                   target_name, atomic_aliasing.disasm.c_str());
+      return 1;
+   }
+   std::printf("PASS(%s): shared_barrier_device_rw_promotion (RW & atomic-alias promoted, kill-switch/RO-WO/atomic-counter clean)\n",
                target_name);
    return 0;
 }
