@@ -884,7 +884,6 @@ gm_mesa_unroll_private_array_loops(nir_shader *nir)
    priv_peephole.indirect_load_ok = true;
    priv_peephole.expensive_alu_ok = true;
    priv_peephole.discard_ok = true;
-   const nir_opt_uub_options priv_uub = {};
    bool progress = true;
    for (int iter = 0; progress && iter < 16; ++iter) {
       progress = false;
@@ -905,7 +904,6 @@ gm_mesa_unroll_private_array_loops(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_undef);
       NIR_PASS(progress, nir, nir_opt_peephole_select, &priv_peephole);
       NIR_PASS(progress, nir, nir_opt_phi_to_bool);
-      NIR_PASS(_, nir, nir_opt_uub, &priv_uub);
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_dce);
       nir_foreach_function_impl (impl, nir) {
@@ -1542,8 +1540,6 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_algebraic_sorts);
       if (rad_info->gfx_level >= GFX11)
          NIR_PASS(_, nir, ac_nir_opt_flip_if_for_mem_loads);
-      const nir_opt_uub_options uub_opts = {};
-      NIR_PASS(_, nir, nir_opt_uub, &uub_opts);
    }
 
    lower_alu_for_gfx12(nir);

@@ -823,7 +823,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                     const uint32_t bs = intr->def.bit_size;
                                     const uint32_t nc = intr->def.num_components;
                                     const bool is_const_off = eval_const_u64(intr->src[1].ssa, off);
-                                    const bool is_narrow_word = (bs == 8u || bs == 16u) && nc == 1u;
+                                    const bool is_narrow_word = (bs == 8u || bs == 16u) && (bs * nc) <= 32u;
                                     const bool is_wide_words = (bs == 32u || bs == 64u) && (nc * (bs / 32u) <= 4u);
                                     if (!is_const_off || (off & 3u) != 0u || (!is_narrow_word && !is_wide_words)) {
                                         const uint32_t diag = ((is_const_off ? 0u : 1u) << 24u) |
