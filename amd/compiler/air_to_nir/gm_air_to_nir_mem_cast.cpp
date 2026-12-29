@@ -64,6 +64,178 @@ static uint32_t prove_def_pow2_align(nir_def *d, uint32_t max_align, int depth) 
     return 1u;
 }
 
+/* File-local sound CFG reachability analysis for direct `device` (addrspace 1)
+ * read-only Metal [[buffer(k)]] parameters when `module_has_device_writes_` is true.
+ * Returns a bitmask of Metal buffer indices (< 31) whose loads in the entry function
+ * cannot be reached from any device write, store intrinsic, or callee (neither earlier
+ * in the same block nor via any CFG/loop back-edge) and where the function has no
+ * device atomics, barriers, or fences. */
+static uint32_t compute_cfg_ro_direct_dev_mask(const AirModule *mod,
+                                               const AirFunction *fn,
+                                               const AirEntryPointMeta &entry) {
+    if (!mod || !fn || fn->value_id != entry.func_val_id) return 0u;
+    const size_t nbb_sz = fn->blocks.size();
+    if (nbb_sz == 0u || nbb_sz > 64u) return 0u;
+    const uint32_t nbb = static_cast<uint32_t>(nbb_sz);
+
+    uint32_t writeable_slots = 0u;
+    std::vector<std::pair<uint32_t, uint32_t>> ro_dev_args; // (arg_val_id, metal_index)
+    for (const auto &am : entry.inputs) {
+        if (am.kind != AirArgKind::Buffer || am.location_index >= 31u) continue;
+        if (am.address_space != 1u) continue;
+        const uint32_t eff_access = am.access ? am.access : static_cast<uint32_t>(GM_AIR_ACCESS_READ);
+        if (eff_access & GM_AIR_ACCESS_WRITE) {
+            writeable_slots |= (1u << am.location_index);
+            continue;
+        }
+        if (am.arg_index < fn->arg_value_ids.size()) {
+            ro_dev_args.push_back({fn->arg_value_ids[am.arg_index], am.location_index});
+        }
+    }
+    if (ro_dev_args.empty()) return 0u;
+
+    struct DevWritePos {
+        uint32_t bb = 0u;
+        uint32_t idx = 0u;
+    };
+    std::unordered_map<uint32_t, std::vector<const AirInst *>> uses;
+    std::unordered_map<const AirInst *, std::pair<uint32_t, uint32_t>> inst_pos;
+    std::vector<DevWritePos> dev_writes;
+    uint64_t cfg_reach[64]{};
+
+    for (uint32_t bi = 0u; bi < nbb; ++bi) {
+        const auto &bb = fn->blocks[bi];
+        for (uint32_t ii = 0u; ii < bb.insts.size(); ++ii) {
+            const AirInst &mi = bb.insts[ii];
+            inst_pos[&mi] = {bi, ii};
+            for (uint32_t op : mi.operands) {
+                if (op != 0u) uses[op].push_back(&mi);
+            }
+            for (const auto &inc : mi.phi) {
+                if (inc.val_id != 0u) uses[inc.val_id].push_back(&mi);
+            }
+
+            if (mi.kind == InstKind::AtomicRmw || mi.kind == InstKind::CmpXchg) {
+                return 0u;
+            }
+            if (mi.kind == InstKind::Store && !mi.operands.empty()) {
+                uint32_t ptid = 0u;
+                if (const AirValueRef *vr = mod->lookup_value(fn, mi.operands[0])) ptid = vr->type_id;
+                bool is_dev_store = true;
+                if (ptid < mod->types.size() && mod->types[ptid].kind == TypeKind::Pointer) {
+                    is_dev_store = (mod->types[ptid].addr_space == 1u);
+                }
+                if (is_dev_store) dev_writes.push_back({bi, ii});
+            } else if (mi.kind == InstKind::Call) {
+                const AirFunction *cf = mod->lookup_function(mi.callee_val_id);
+                if (!cf || cf->name.find("atomic") != std::string::npos ||
+                    cf->name.find("barrier") != std::string::npos ||
+                    cf->name.find("fence") != std::string::npos) {
+                    return 0u;
+                }
+                if (!cf->is_declaration ||
+                    cf->name.find("store") != std::string::npos ||
+                    cf->name.find("write") != std::string::npos ||
+                    cf->name.rfind("llvm.memcpy", 0) == 0 ||
+                    cf->name.rfind("llvm.memmove", 0) == 0 ||
+                    cf->name.rfind("llvm.memset", 0) == 0) {
+                    dev_writes.push_back({bi, ii});
+                }
+            }
+        }
+        if (!bb.insts.empty()) {
+            const auto &term = bb.insts.back();
+            if (term.kind == InstKind::Br) {
+                if (term.br_true_bb < nbb) cfg_reach[bi] |= (1ULL << term.br_true_bb);
+                if (term.br_is_cond && term.br_false_bb < nbb) cfg_reach[bi] |= (1ULL << term.br_false_bb);
+            } else if (term.kind == InstKind::Switch) {
+                if (term.br_false_bb < nbb) cfg_reach[bi] |= (1ULL << term.br_false_bb);
+                for (const auto &sc : term.sw_cases) {
+                    if (sc.bb_idx < nbb) cfg_reach[bi] |= (1ULL << sc.bb_idx);
+                }
+            }
+        }
+    }
+
+    for (uint32_t k = 0u; k < nbb; ++k) {
+        const uint64_t kbit = (1ULL << k);
+        const uint64_t kmask = cfg_reach[k];
+        for (uint32_t bi = 0u; bi < nbb; ++bi) {
+            if (cfg_reach[bi] & kbit) cfg_reach[bi] |= kmask;
+        }
+    }
+
+    uint32_t mask = 0u;
+    for (const auto &[pvid, metal_idx] : ro_dev_args) {
+        if ((writeable_slots & (1u << metal_idx)) != 0u) continue;
+        bool ok_ro = true;
+        std::vector<const AirInst *> loads;
+        std::unordered_set<uint32_t> seen;
+        std::vector<uint32_t> wl;
+        seen.insert(pvid);
+        wl.push_back(pvid);
+        for (size_t wi = 0u; wi < wl.size() && ok_ro; ++wi) {
+            const uint32_t cur_v = wl[wi];
+            auto uit = uses.find(cur_v);
+            if (uit == uses.end()) continue;
+            for (const AirInst *ui : uit->second) {
+                if (!ui) continue;
+                if (ui->kind == InstKind::Gep || ui->kind == InstKind::Cast || ui->kind == InstKind::Phi) {
+                    if (ui->value_id != 0u && seen.insert(ui->value_id).second) wl.push_back(ui->value_id);
+                } else if (ui->kind == InstKind::Select) {
+                    if (ui->operands.size() >= 3u && (ui->operands[1] == cur_v || ui->operands[2] == cur_v)) {
+                        if (ui->value_id != 0u && seen.insert(ui->value_id).second) wl.push_back(ui->value_id);
+                    } else {
+                        ok_ro = false;
+                        break;
+                    }
+                } else if (ui->kind == InstKind::Load) {
+                    if (!ui->operands.empty() && ui->operands[0] == cur_v) {
+                        loads.push_back(ui);
+                    } else {
+                        ok_ro = false;
+                        break;
+                    }
+                } else if (ui->kind == InstKind::Cmp) {
+                    continue;
+                } else {
+                    ok_ro = false;
+                    break;
+                }
+            }
+        }
+        if (!ok_ro || loads.empty()) continue;
+        for (const AirInst *li : loads) {
+            auto pit = inst_pos.find(li);
+            if (pit == inst_pos.end()) {
+                ok_ro = false;
+                break;
+            }
+            const uint32_t bL = pit->second.first;
+            const uint32_t iL = pit->second.second;
+            for (const auto &ws : dev_writes) {
+                if (ws.bb == bL) {
+                    if (ws.idx < iL || ((cfg_reach[ws.bb] >> bL) & 1ULL)) {
+                        ok_ro = false;
+                        break;
+                    }
+                } else if ((cfg_reach[ws.bb] >> bL) & 1ULL) {
+                    ok_ro = false;
+                    break;
+                }
+            }
+            if (!ok_ro) break;
+        }
+        if (ok_ro) mask |= (1u << metal_idx);
+    }
+    return mask;
+}
+
+static bool dir_ro_smem_disabled() {
+    const char *e = std::getenv("GM_AIR_NO_DIR_RO");
+    return e && e[0] != '\0' && e[0] != '0';
+}
+
 /* Clamp AIR threadgroup align metadata above scalar element size unless both the
  * slot base and byte offset prove that alignment; prevents misaligned ds_read/write_b64/b128. */
 static uint32_t shared_align_mul(const PointerRef &ptr, nir_def *off,
@@ -726,12 +898,21 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                                    ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                    : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
                 struct _nir_load_ssbo_indices idx{};
+                const uint32_t eff_cfg_ro_mask =
+                    (!is_coh_or_vol && !dir_ro_smem_disabled() && module_has_device_writes_ &&
+                     !(ptr.access & GM_AIR_ACCESS_WRITE) && !ptr.is_promoted_lsu_ssbo &&
+                     !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u)
+                        ? (cfg_ro_direct_dev_mask_ | compute_cfg_ro_direct_dev_mask(cur_mod_, cur_fn_, entry_))
+                        : 0u;
                 const bool is_cfg_ro_direct =
                     !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
-                    ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u);
-                (void)is_cfg_ro_direct;
+                    ((eff_cfg_ro_mask & (1u << ptr.metal_index)) != 0u);
+                const bool ro_dev_can_reorder =
+                    !is_coh_or_vol && !dir_ro_smem_disabled() &&
+                    !(ptr.access & GM_AIR_ACCESS_WRITE) && !ptr.is_promoted_lsu_ssbo &&
+                    (!module_has_device_writes_ || is_cfg_ro_direct);
                 unsigned base_acc = 0u;
-                if (ptr.address_space == 2u) {
+                if (ptr.address_space == 2u || ro_dev_can_reorder) {
                     base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
                 } else if (!(ptr.access & GM_AIR_ACCESS_WRITE)) {
                     base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE);
@@ -927,20 +1108,24 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                 return true;
             }
             struct _nir_load_ssbo_indices idx{};
+            const uint32_t eff_cfg_ro_mask =
+                (!is_coh_or_vol && !dir_ro_smem_disabled() && module_has_device_writes_ &&
+                 !(ptr.access & GM_AIR_ACCESS_WRITE) && !ptr.is_promoted_lsu_ssbo &&
+                 !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u)
+                    ? (cfg_ro_direct_dev_mask_ | compute_cfg_ro_direct_dev_mask(cur_mod_, cur_fn_, entry_))
+                    : 0u;
             const bool is_cfg_ro_direct =
                 !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
-                ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u);
-            const bool can_reorder_tp =
-                !ptr.is_promoted_lsu_ssbo &&
-                ((ptr.address_space == 2u) || ptr.is_promoted_tp_argbuf ||
-                 !module_has_device_writes_ || is_cfg_ro_direct);
-            (void)is_cfg_ro_direct;
-            (void)can_reorder_tp;
-            // Scalar cache (SMEM/K$) reordering is permitted strictly for Metal constant
-            // address space (addrspace(2)); device buffers remain on VMEM to stay coherent
-            // with writable aliases in the same dispatch or command buffer.
+                ((eff_cfg_ro_mask & (1u << ptr.metal_index)) != 0u);
+            const bool ro_dev_can_reorder =
+                !is_coh_or_vol && !dir_ro_smem_disabled() &&
+                !(ptr.access & GM_AIR_ACCESS_WRITE) && !ptr.is_promoted_lsu_ssbo &&
+                (!module_has_device_writes_ || is_cfg_ro_direct);
+            // Allow ACCESS_CAN_REORDER (enabling K$ scalarization, LICM, CSE, and cross-store
+            // vectorization) for Metal constant space (addrspace(2)) and direct read-only
+            // device buffers proven unreachable from any device write or sync/atomic.
             unsigned base_acc = 0u;
-            if (ptr.address_space == 2u) {
+            if (ptr.address_space == 2u || ro_dev_can_reorder) {
                 base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
             } else if (!(ptr.access & GM_AIR_ACCESS_WRITE)) {
                 base_acc = static_cast<unsigned>(ACCESS_NON_WRITEABLE);

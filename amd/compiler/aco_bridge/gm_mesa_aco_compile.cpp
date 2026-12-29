@@ -982,6 +982,73 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    nir->info.min_subgroup_size = wave_size;
    nir->info.max_subgroup_size = wave_size;
 
+   /* Lower compute function-temp indirect derefs via Mesa's GFX12 private-stack-to-LDS
+    * pass (matching RADV radv_shader_compute.c), respecting existing/typed LDS, dynamic
+    * threadgroup memory, and GARNET_GFX12_CS_PRIVATE_STACK_OPT=0 kill-switch. */
+   auto lower_compute_indirect_derefs = [&](nir_shader *s) {
+      bool has_dynamic_shared = false;
+      uint64_t unlowered_shared_bytes = 0u;
+      nir_foreach_variable_with_modes (sv, s, nir_var_mem_shared) {
+         unsigned sz = 0u, al = 0u;
+         glsl_get_natural_size_align_bytes(sv->type, &sz, &al);
+         const uint64_t align_mask = std::max<uint64_t>(al, 16u) - 1u;
+         unlowered_shared_bytes = (unlowered_shared_bytes + align_mask) & ~align_mask;
+         unlowered_shared_bytes += sz;
+      }
+      if (s->info.shared_size == 0u && unlowered_shared_bytes == 0u) {
+         nir_foreach_function_impl (impl, s) {
+            nir_foreach_block (block, impl) {
+               nir_foreach_instr (instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+                  case nir_intrinsic_load_shared:
+                  case nir_intrinsic_store_shared:
+                  case nir_intrinsic_shared_atomic:
+                  case nir_intrinsic_shared_atomic_swap:
+                     has_dynamic_shared = true;
+                     break;
+                  default:
+                     break;
+                  }
+                  if (has_dynamic_shared)
+                     break;
+               }
+               if (has_dynamic_shared)
+                  break;
+            }
+            if (has_dynamic_shared)
+               break;
+         }
+      }
+      const bool allow_lds_promote =
+          rad_info->gfx_level >= GFX12 && opts.gfx12_cs_private_stack_opt &&
+          !s->info.internal && s->info.ray_queries == 0u &&
+          !s->info.workgroup_size_variable && !has_dynamic_shared &&
+          gm_mesa_opt_env_enabled("GARNET_GFX12_CS_PRIVATE_STACK_OPT",
+                                  "GARNET_NO_GFX12_CS_PRIVATE_STACK_OPT");
+      const uint32_t lds_cap = std::min<uint32_t>(
+          ac_get_max_lds_size_per_wg(rad_info->gfx_level, MESA_SHADER_COMPUTE, false), 32768u);
+      const uint32_t avail_lds =
+          (unlowered_shared_bytes < lds_cap) ? (lds_cap - static_cast<uint32_t>(unlowered_shared_bytes)) : 0u;
+      if (allow_lds_promote && avail_lds > s->info.shared_size) {
+         const ac_nir_cs_indirect_derefs_options indirect_opts = {
+             .scratch_threshold = 256,
+             .max_lds_bytes = avail_lds,
+             .promote_to_lds = true,
+         };
+         NIR_PASS(_, s, ac_nir_lower_indirect_derefs_cs, &rad_info->compiler_info, &indirect_opts);
+         NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees,
+                  nir_var_shader_temp, UINT32_MAX);
+      } else {
+         NIR_PASS(_, s, nir_lower_vars_to_scratch, 256,
+                  glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+         NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees,
+                  static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
+                  UINT32_MAX);
+      }
+   };
+
    /* 4. Lower cooperative matrices if present (shared hoisted pass + LDS explicit IO). */
    if (nir->info.cs.has_cooperative_matrix) {
       NIR_PASS(_, nir, ac_nir_lower_cooperative_matrix, rad_info->gfx_level, wave_size);
@@ -1000,11 +1067,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       if (gm_mesa_opt_env_enabled("GARNET_OPT_LARGE_CONSTANTS", "GARNET_NO_OPT_LARGE_CONSTANTS")) {
          NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
       }
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
-               glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
-      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-               static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
-               UINT32_MAX);
+      lower_compute_indirect_derefs(nir);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       if (opts.enable_wmma_coalesce) {
          NIR_PASS(_, nir, gm_mesa_opt_wmma_coalesce, rad_info->gfx_level, true);
@@ -1024,11 +1087,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       if (gm_mesa_opt_env_enabled("GARNET_OPT_LARGE_CONSTANTS", "GARNET_NO_OPT_LARGE_CONSTANTS")) {
          NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
       }
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
-               glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
-      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-               static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
-               UINT32_MAX);
+      lower_compute_indirect_derefs(nir);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, nir_remove_dead_variables,
                static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
@@ -1308,12 +1367,25 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    };
    NIR_PASS(_, nir, ac_nir_lower_intrinsics_to_args, args, &args_opts);
 
-   NIR_PASS(_, nir, nir_opt_dce);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_constant_folding);
-   NIR_PASS(_, nir, nir_opt_cse);
-   NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
-   NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+   /* Match RADV radv_optimize_nir before load/store vectorization so multi-step
+    * address expressions (e.g. ((gid << 2) + i) << 2 -> (gid << 4) + 4*i) fold to
+    * fixpoint while global/shared accesses are still vectorizable (before
+    * ac_nir_lower_global_access turns load_global into load_global_amd). */
+   {
+      bool pre_vec_progress = true;
+      for (int iter = 0; pre_vec_progress && iter < 6; ++iter) {
+         pre_vec_progress = false;
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(pre_vec_progress, nir, nir_opt_copy_prop);
+         NIR_PASS(pre_vec_progress, nir, nir_opt_constant_folding);
+         NIR_PASS(pre_vec_progress, nir, nir_opt_algebraic);
+         NIR_PASS(pre_vec_progress, nir, nir_opt_cse);
+         NIR_PASS(pre_vec_progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      }
+      if (gm_mesa_nir_shader_has_loops(nir))
+         NIR_PASS(_, nir, nir_opt_licm, nullptr);
+      NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+   }
 
    NIR_PASS(_, nir, nir_lower_memory_model);
    NIR_PASS(_, nir, ac_nir_flag_smem_for_loads, rad_info->gfx_level, false);
@@ -1370,6 +1442,9 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
          };
          NIR_PASS(_, s, nir_opt_offsets, &offset_options);
       }
+      if (rad_info->gfx_level >= GFX8)
+         NIR_PASS(_, s, nir_opt_mqsad);
+      NIR_PASS(_, s, nir_opt_reassociate_for_fma);
       bool late_progress = true;
       for (int iter = 0; late_progress && iter < 8; ++iter) {
          late_progress = false;
@@ -1394,6 +1469,21 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
 
    lower_alu_for_gfx12(nir);
    run_algebraic_opt(nir);
+
+   if (gm_mesa_opt_env_enabled("GARNET_LATE_LS_VECTORIZE", "GARNET_NO_LATE_LS_VECTORIZE")) {
+      bool late_vec_progress = false;
+      NIR_PASS(late_vec_progress, nir, nir_opt_load_store_vectorize, &vec_opts);
+      if (late_vec_progress) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+         NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
+         if (rad_info->gfx_level >= GFX12 && opts.enable_lds_read_b128 &&
+             gm_mesa_opt_env_enabled("GARNET_LDS_B128", "GARNET_NO_LDS_B128")) {
+            NIR_PASS(_, nir, gm_mesa_coalesce_shared_b128_gfx12);
+         }
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_split_fp64);
    if (ac_nir_might_lower_bit_size(nir)) {

@@ -248,8 +248,16 @@ gm_mesa_lower_partial_threadgroups(nir_shader *nir,
    }
 
    const bool oblivious = !force_partition_observing && gm_mesa_is_partition_oblivious(nir);
+   const bool has_nd_wg =
+       !nir->info.workgroup_size_variable &&
+       nir->info.workgroup_size[0] > 0 &&
+       (nir->info.workgroup_size[1] > 1 || nir->info.workgroup_size[2] > 1);
+   const char *force_1d_env = std::getenv("GARNET_PARTIAL_TG_1D_TILES");
+   const bool force_1d_tiles = force_1d_env && std::strcmp(force_1d_env, "1") == 0;
+   const bool keep_nd_shape = oblivious && has_nd_wg && !force_1d_tiles;
+   const bool use_grid_tiles = oblivious && !keep_nd_shape;
    if (out_uses_grid_tiles)
-      *out_uses_grid_tiles = oblivious;
+      *out_uses_grid_tiles = use_grid_tiles;
 
    if (oblivious && has_non_entry_impl)
       return false; /* callee rewrites are not tail-guarded here; reject fail-closed */
@@ -262,7 +270,35 @@ gm_mesa_lower_partial_threadgroups(nir_shader *nir,
       return nir_load_global(&b, 3, 32, grid_addr, .access = tbl_access, .align_mul = 4);
    };
 
-   if (oblivious) {
+   if (keep_nd_shape) {
+      /*
+       * Partition-oblivious 2D/3D compute kernel: preserve the caller's exact
+       * 2D/3D workgroup shape (retaining SW_64KB_2D texture/L0 tile locality)
+       * and guard execution with a single hardware global_invocation_id bounds
+       * check (zero 32-bit udiv/umod reconstruction).
+       */
+      nir_cf_list body_cf;
+      nir_cf_extract(&body_cf, nir_before_impl(impl), nir_after_impl(impl));
+
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_def *grid_dims = load_grid_dims(b);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *in_bounds = nir_iand(
+          &b,
+          nir_iand(&b, nir_ult(&b, nir_channel(&b, gid, 0), nir_channel(&b, grid_dims, 0)),
+                   nir_ult(&b, nir_channel(&b, gid, 1), nir_channel(&b, grid_dims, 1))),
+          nir_ult(&b, nir_channel(&b, gid, 2), nir_channel(&b, grid_dims, 2)));
+
+      nir_if *guard_if = nir_push_if(&b, in_bounds);
+      nir_cf_reinsert(&body_cf, nir_before_cf_list(&guard_if->then_list));
+      nir_pop_if(&b, guard_if);
+
+      nir_progress(true, impl, nir_metadata_none);
+      NIR_PASS(_, nir, nir_lower_returns);
+      return true;
+   }
+
+   if (use_grid_tiles) {
       /*
        * Partition-oblivious compute kernel: lower to fixed [256, 1, 1] grid tiles,
        * reconstruct 3D (gx, gy, gz) from Stage Binding Table dispatch_grid_dims,

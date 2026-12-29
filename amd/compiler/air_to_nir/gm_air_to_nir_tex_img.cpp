@@ -7,6 +7,65 @@ namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
 namespace detail {
 
+namespace {
+struct ModuleTexRwUsage {
+    bool has_writes = true;
+    bool has_reads = true;
+};
+
+static ModuleTexRwUsage analyze_module_tex_rw(const AirModule *mod, const AirFunction *entry_fn) {
+    const char *no_opt = std::getenv("GARNET_NO_TEX_RW_OPT");
+    if ((no_opt && std::strcmp(no_opt, "1") == 0) || !mod || !entry_fn) {
+        return {true, true};
+    }
+
+    ModuleTexRwUsage u{false, false};
+    std::vector<const AirFunction *> wl;
+    std::unordered_set<const AirFunction *> seen;
+    wl.push_back(entry_fn);
+    seen.insert(entry_fn);
+    for (size_t fi = 0; fi < wl.size() && !(u.has_writes && u.has_reads); ++fi) {
+        const AirFunction *fn = wl[fi];
+        if (!fn || fn->is_declaration) continue;
+        for (const auto &bb : fn->blocks) {
+            for (const auto &mi : bb.insts) {
+                if (mi.kind != InstKind::Call) continue;
+                const AirFunction *cf = mod->lookup_function(mi.callee_val_id);
+                if (!cf) {
+                    u.has_writes = true;
+                    u.has_reads = true;
+                    break;
+                }
+                if (!cf->is_declaration) {
+                    if (seen.insert(cf).second) wl.push_back(cf);
+                    continue;
+                }
+                const std::string &cn = cf->name;
+                if (starts_with(cn, "air.write_texture_") ||
+                    starts_with(cn, "air.write_imageblock_slice_to_texture_")) {
+                    u.has_writes = true;
+                } else if (starts_with(cn, "air.atomic_fetch_") ||
+                           starts_with(cn, "air.atomic_exchange_explicit_texture_") ||
+                           starts_with(cn, "air.atomic_compare_exchange_weak_explicit_texture_")) {
+                    if (cn.find("_texture_") != std::string::npos) {
+                        u.has_writes = true;
+                        u.has_reads = true;
+                    }
+                } else if (starts_with(cn, "air.read_texture_") ||
+                           starts_with(cn, "air.read_depth_") ||
+                           starts_with(cn, "air.block_read_texture_") ||
+                           starts_with(cn, "air.sample_") ||
+                           starts_with(cn, "air.gather_")) {
+                    u.has_reads = true;
+                }
+            }
+            if (u.has_writes && u.has_reads) break;
+        }
+    }
+    return u;
+}
+} // namespace
+
 bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
         if (args.empty() || !args[0].is_ptr) {
             return fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing texture handle operand");
@@ -356,11 +415,14 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 (opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS))
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
-            /* Only read_write or explicit device_coherent texture stores need SCOPE_DEV;
-             * write-only access::write textures stay GL2-cached (SCOPE_CU) so downstream
-             * compute passes hit GL2 instead of flushing every texel past GL2 to MALL. */
+            /* Only read_write textures in kernels that actually read textures (or explicit
+             * device_coherent stores) need SCOPE_DEV; write-only textures or read_write
+             * textures in write-only kernels stay GL2-cached (SCOPE_CU). */
+            const AirFunction *entry_fn = cur_mod_->lookup_function(entry_.func_val_id);
+            const ModuleTexRwUsage tex_rw = analyze_module_tex_rw(cur_mod_, entry_fn);
             const gl_access_qualifier store_access =
-                ((tex_ptr.access & GM_AIR_ACCESS_READ) != 0u || contains(name, ".device_coherent."))
+                (contains(name, ".device_coherent.") ||
+                 (((tex_ptr.access & GM_AIR_ACCESS_READ) != 0u) && tex_rw.has_reads))
                     ? ACCESS_COHERENT
                     : ACCESS_NON_READABLE;
             if (opts_.bindless) {
@@ -700,7 +762,10 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 nir_intrinsic_set_image_dim(load, GLSL_SAMPLER_DIM_CUBE);
                 nir_intrinsic_set_image_array(load, is_array);
                 nir_intrinsic_set_format(load, PIPE_FORMAT_NONE);
-                if ((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u || contains(name, ".device_coherent.")) {
+                const AirFunction *entry_fn_cube = cur_mod_->lookup_function(entry_.func_val_id);
+                const ModuleTexRwUsage tex_rw_cube = analyze_module_tex_rw(cur_mod_, entry_fn_cube);
+                if (contains(name, ".device_coherent.") ||
+                    (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_cube.has_writes)) {
                     nir_intrinsic_set_access(load, ACCESS_COHERENT);
                 }
                 nir_intrinsic_set_dest_type(load, dest_alu);
@@ -739,10 +804,14 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
 
             // A texture instruction may be merged with, or moved across, the shader's own writes
-            // or device-coherent writes. Writable or device_coherent textures therefore read with
-            // an ACCESS_COHERENT image load (using sparse_load when residency feedback is needed).
+            // or device-coherent writes. Writable textures in shaders that perform texture writes
+            // (or explicit device_coherent reads) therefore use an ACCESS_COHERENT image load;
+            // read_write textures in read-only shaders safely stay on L0-cached txf.
             const bool is_dev_coh_tex = contains(name, ".device_coherent.");
-            if (opts_.bindless && (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) || is_dev_coh_tex) &&
+            const AirFunction *entry_fn_rd = cur_mod_->lookup_function(entry_.func_val_id);
+            const ModuleTexRwUsage tex_rw_rd = analyze_module_tex_rw(cur_mod_, entry_fn_rd);
+            if (opts_.bindless &&
+                (is_dev_coh_tex || (((rtex_ptr.access & GM_AIR_ACCESS_WRITE) != 0u) && tex_rw_rd.has_writes)) &&
                 dim != GLSL_SAMPLER_DIM_CUBE) {
                 const bool one_sample = is_ms && opts_.single_sample;
                 nir_def *zero = nir_imm_int(&b_, 0);
