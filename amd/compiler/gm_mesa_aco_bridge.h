@@ -142,6 +142,10 @@ struct gm_gfx12_compute_args {
    /* Memory reached through pointers or resource IDs loaded from memory. */
    bool reads_memory_pointers = false;
    bool writes_memory_pointers = false;
+   /* Post-specialization, post-DCE Metal buffer slot masks (bits 0..30);
+    * fail closed to 0x7FFFFFFFu when dynamic slots, heaps, or pointers apply. */
+   uint32_t live_buffer_mask = 0x7FFFFFFFu;
+   uint32_t written_buffer_mask = 0x7FFFFFFFu;
 };
 
 /*
@@ -231,6 +235,10 @@ struct gm_aco_compiled_shader {
    /* Memory reached through pointers or resource IDs loaded from memory. */
    bool reads_memory_pointers = false;
    bool writes_memory_pointers = false;
+   /* Post-specialization, post-DCE Metal buffer slot masks (bits 0..30);
+    * fail closed to 0x7FFFFFFFu when dynamic slots, heaps, or pointers apply. */
+   uint32_t live_buffer_mask = 0x7FFFFFFFu;
+   uint32_t written_buffer_mask = 0x7FFFFFFFu;
    /* Software partial_threadgroups reflection metadata (never hardware PARTIAL_TG_EN) */
    bool uses_grid_tiles = false;
    bool has_partial_tg_guard = false;

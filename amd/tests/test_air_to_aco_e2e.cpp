@@ -1831,6 +1831,365 @@ static int run_gfx12_compute_opt_checks_for_family(enum radeon_family family, co
                     family_name);
     }
 
+    // 7. Pre-descriptor SSBO/UBO b64/b128 vectorization + nuw GFX12 offset:N folding
+    //    + wrapping arithmetic soundness + post-NIR live/written buffer masks.
+    {
+        auto has_load_b128 = [](const std::string &asm_str) {
+            return asm_str.find("global_load_b128") != std::string::npos ||
+                   asm_str.find("global_load_dwordx4") != std::string::npos;
+        };
+        auto has_store_b128 = [](const std::string &asm_str) {
+            return asm_str.find("global_store_b128") != std::string::npos ||
+                   asm_str.find("global_store_dwordx4") != std::string::npos;
+        };
+        auto has_load_b64 = [](const std::string &asm_str) {
+            return asm_str.find("global_load_b64") != std::string::npos ||
+                   asm_str.find("global_load_dwordx2") != std::string::npos;
+        };
+        auto has_store_b64 = [](const std::string &asm_str) {
+            return asm_str.find("global_store_b64") != std::string::npos ||
+                   asm_str.find("global_store_dwordx2") != std::string::npos;
+        };
+
+        // 7a. Adjacent 4x f32 SSBO loads & stores vectorize into global_load_b128 + global_store_b128
+        //     and report exact post-NIR live_buffer_mask / written_buffer_mask (slot 0 RO, slot 1 RW).
+        {
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "ssbo_vec4_copy");
+            b.shader->info.internal = false;
+            b.shader->info.workgroup_size[0] = 64;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+            nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *base_off = nir_ishl_imm(&b, gid, 4);
+            nir_def *src = make_res(b, 0u);
+            nir_def *dst = make_res(b, 1u);
+            nir_def *v0 = nir_load_ssbo(&b, 1, 32, src, base_off, .align_mul = 4);
+            nir_def *v1 = nir_load_ssbo(&b, 1, 32, src, nir_iadd_imm(&b, base_off, 4), .align_mul = 4);
+            nir_def *v2 = nir_load_ssbo(&b, 1, 32, src, nir_iadd_imm(&b, base_off, 8), .align_mul = 4);
+            nir_def *v3 = nir_load_ssbo(&b, 1, 32, src, nir_iadd_imm(&b, base_off, 12), .align_mul = 4);
+            nir_store_ssbo(&b, nir_fadd(&b, v0, v0), dst, base_off, .write_mask = 1, .align_mul = 4);
+            nir_store_ssbo(&b, nir_fadd(&b, v1, v1), dst, nir_iadd_imm(&b, base_off, 4), .write_mask = 1, .align_mul = 4);
+            nir_store_ssbo(&b, nir_fadd(&b, v2, v2), dst, nir_iadd_imm(&b, base_off, 8), .write_mask = 1, .align_mul = 4);
+            nir_store_ssbo(&b, nir_fadd(&b, v3, v3), dst, nir_iadd_imm(&b, base_off, 12), .write_mask = 1, .align_mul = 4);
+
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = true;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+            ralloc_free(b.shader);
+            if (!res.ok || !has_load_b128(res.disasm) || !has_store_b128(res.disasm) ||
+                res.live_buffer_mask != 0x3u || res.written_buffer_mask != 0x2u) {
+                std::fprintf(stderr,
+                             "FAIL: %s ssbo vec4 vectorize: ok=%d l128=%d s128=%d live=0x%x wr=0x%x\n%s\n",
+                             family_name, res.ok, has_load_b128(res.disasm), has_store_b128(res.disasm),
+                             res.live_buffer_mask, res.written_buffer_mask, res.disasm.c_str());
+                return 1;
+            }
+        }
+
+        // 7b. AIR struct GEP (non-const device struct { float a,b,c,d,e,f,g,h; }) lowers through
+        //     air_to_nir with nuw struct field offsets -> global_load_b64 + global_store_b64 + offset:16
+        //     and proves non-const slot 0 is read-only (live=0x3, written=0x2) while unused slot 2 is 0.
+        {
+            gm::air::AirModule mod;
+            auto add_ty = [&](gm::air::AirType t) -> uint32_t {
+                uint32_t id = static_cast<uint32_t>(mod.types.size());
+                mod.types.push_back(std::move(t));
+                return id;
+            };
+            gm::air::AirType tv; tv.kind = gm::air::TypeKind::Void; add_ty(tv); // 0
+            gm::air::AirType ti32; ti32.kind = gm::air::TypeKind::Integer; ti32.bit_width = 32; add_ty(ti32); // 1
+            gm::air::AirType tf32; tf32.kind = gm::air::TypeKind::Float; add_ty(tf32); // 2
+            gm::air::AirType tst; tst.kind = gm::air::TypeKind::Struct;
+            tst.fields = {2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u}; // 32-byte struct (fields 4,5 at +16,+20)
+            add_ty(tst); // 3
+            gm::air::AirType tptr_st; tptr_st.kind = gm::air::TypeKind::Pointer;
+            tptr_st.elem_type = 3u; tptr_st.addr_space = 1u; add_ty(tptr_st); // 4
+            gm::air::AirType tptr_f; tptr_f.kind = gm::air::TypeKind::Pointer;
+            tptr_f.elem_type = 2u; tptr_f.addr_space = 1u; add_ty(tptr_f); // 5
+            gm::air::AirType tf_sig; tf_sig.kind = gm::air::TypeKind::Function;
+            tf_sig.elem_type = 0u; tf_sig.fields = {4u, 4u, 4u, 1u}; add_ty(tf_sig); // 6
+
+            auto add_const_i32 = [&](int64_t v) -> uint32_t {
+                uint32_t cid = static_cast<uint32_t>(mod.constants.size());
+                gm::air::AirConstant c;
+                c.kind = gm::air::ValueKind::ConstInt;
+                c.type_id = 1u;
+                c.int_val = v;
+                mod.constants.push_back(c);
+                uint32_t vid = static_cast<uint32_t>(mod.values.size());
+                mod.values.push_back({gm::air::ValueKind::ConstInt, 1u, cid});
+                return vid;
+            };
+            mod.values.push_back({gm::air::ValueKind::Invalid, 0u, 0u});
+            const uint32_t c0 = add_const_i32(0);
+            const uint32_t c1 = add_const_i32(1);
+            const uint32_t c4 = add_const_i32(4);
+            const uint32_t c5 = add_const_i32(5);
+
+            gm::air::AirFunction fn;
+            fn.name = "struct_gep_vec_offset_kernel";
+            fn.func_type_id = 6u;
+            fn.is_declaration = false;
+            fn.value_id = static_cast<uint32_t>(mod.values.size());
+            mod.values.push_back({gm::air::ValueKind::Function, 6u, 0u});
+            fn.local_value_base = static_cast<uint32_t>(mod.values.size());
+            auto add_arg = [&](uint32_t tid) -> uint32_t {
+                uint32_t vid = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
+                uint32_t aidx = static_cast<uint32_t>(fn.arg_type_ids.size());
+                fn.arg_type_ids.push_back(tid);
+                fn.arg_value_ids.push_back(vid);
+                fn.local_values.push_back({gm::air::ValueKind::Argument, tid, aidx});
+                return vid;
+            };
+            const uint32_t arg_in = add_arg(4u);
+            const uint32_t arg_out = add_arg(4u);
+            (void)add_arg(4u); // unused slot 2
+            const uint32_t arg_gid = add_arg(1u);
+
+            gm::air::AirBasicBlock bb;
+            auto emit_inst = [&](gm::air::AirInst inst, bool has_val) -> uint32_t {
+                uint32_t id = 0u;
+                const uint32_t ii = static_cast<uint32_t>(bb.insts.size());
+                if (has_val) {
+                    id = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
+                    const uint32_t loc_idx = static_cast<uint32_t>(fn.inst_locs.size());
+                    fn.inst_locs.push_back({0u, ii});
+                    fn.local_values.push_back({gm::air::ValueKind::Instruction, inst.type_id, loc_idx});
+                    inst.value_id = id;
+                }
+                bb.insts.push_back(std::move(inst));
+                return id;
+            };
+            auto emit_gep = [&](uint32_t ptr_v, uint32_t field_c) -> uint32_t {
+                gm::air::AirInst g;
+                g.kind = gm::air::InstKind::Gep;
+                g.type_id = 5u;
+                g.aux_type_id = 3u;
+                g.operands = {ptr_v, arg_gid, field_c};
+                return emit_inst(std::move(g), true);
+            };
+            auto emit_load = [&](uint32_t ptr_v) -> uint32_t {
+                gm::air::AirInst ld;
+                ld.kind = gm::air::InstKind::Load;
+                ld.type_id = 2u;
+                ld.alignment = 4u;
+                ld.operands = {ptr_v};
+                return emit_inst(std::move(ld), true);
+            };
+            auto emit_store = [&](uint32_t ptr_v, uint32_t val_v) {
+                gm::air::AirInst st;
+                st.kind = gm::air::InstKind::Store;
+                st.type_id = 0u;
+                st.alignment = 4u;
+                st.operands = {ptr_v, val_v};
+                emit_inst(std::move(st), false);
+            };
+
+            const uint32_t p_in0 = emit_gep(arg_in, c0);
+            const uint32_t p_in1 = emit_gep(arg_in, c1);
+            const uint32_t p_in4 = emit_gep(arg_in, c4);
+            const uint32_t p_in5 = emit_gep(arg_in, c5);
+            const uint32_t v0 = emit_load(p_in0);
+            const uint32_t v1 = emit_load(p_in1);
+            const uint32_t v4 = emit_load(p_in4);
+            const uint32_t v5 = emit_load(p_in5);
+            emit_store(emit_gep(arg_out, c0), v4);
+            emit_store(emit_gep(arg_out, c1), v5);
+            emit_store(emit_gep(arg_out, c4), v0);
+            emit_store(emit_gep(arg_out, c5), v1);
+
+            gm::air::AirInst ret_i;
+            ret_i.kind = gm::air::InstKind::Ret;
+            ret_i.type_id = 0u;
+            emit_inst(std::move(ret_i), false);
+            fn.blocks.push_back(std::move(bb));
+            mod.functions.push_back(std::move(fn));
+
+            gm::air::AirEntryPointMeta ep;
+            ep.stage = gm::air::AirStage::Compute;
+            ep.func_val_id = mod.functions[0].value_id;
+            ep.func_name = mod.functions[0].name;
+            // Deliberately declare all 3 device buffers as read_write (no `const`) in AIR metadata.
+            gm::air::AirArgMeta a0; a0.arg_index = 0; a0.kind = gm::air::AirArgKind::Buffer; a0.location_index = 0; a0.has_location_index = true; a0.address_space = 1; a0.access = 3;
+            gm::air::AirArgMeta a1; a1.arg_index = 1; a1.kind = gm::air::AirArgKind::Buffer; a1.location_index = 1; a1.has_location_index = true; a1.address_space = 1; a1.access = 3;
+            gm::air::AirArgMeta a2; a2.arg_index = 2; a2.kind = gm::air::AirArgKind::Buffer; a2.location_index = 2; a2.has_location_index = true; a2.address_space = 1; a2.access = 3;
+            gm::air::AirArgMeta a3; a3.arg_index = 3; a3.kind = gm::air::AirArgKind::ThreadPosInGrid;
+            ep.inputs = {a0, a1, a2, a3};
+            mod.entries.push_back(std::move(ep));
+
+            gm::air::GmAirCompilerOptions air_copts;
+            air_copts.nir_options = &nir_opts;
+            gm::air::GmAirLoweringOptions low_opts;
+            low_opts.bindless = true;
+            low_opts.local_size_override[0] = 64u;
+            low_opts.local_size_override[1] = 1u;
+            low_opts.local_size_override[2] = 1u;
+            gm::air::GmAirNirOutput nout = gm::air::lower_air_to_nir(air_copts, mod, mod.entries[0], low_opts);
+            if (nout.status != gm::air::GM_AIR_OK || !nout.nir) {
+                std::fprintf(stderr, "FAIL: %s AIR struct GEP lower failed: status=%d msg=%s\n",
+                             family_name, static_cast<int>(nout.status), nout.error_detail.c_str());
+                return 1;
+            }
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = true;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(nout.nir, &rad_info, copts);
+            ralloc_free(nout.nir);
+            const bool has_off16 = (res.disasm.find("offset:16") != std::string::npos);
+            if (!res.ok || !has_load_b64(res.disasm) || !has_store_b64(res.disasm) || !has_off16 ||
+                res.live_buffer_mask != 0x3u || res.written_buffer_mask != 0x2u) {
+                std::fprintf(stderr,
+                             "FAIL: %s AIR struct GEP: ok=%d l64=%d s64=%d off16=%d live=0x%x wr=0x%x\n%s\n",
+                             family_name, res.ok, has_load_b64(res.disasm), has_store_b64(res.disasm),
+                             has_off16, res.live_buffer_mask, res.written_buffer_mask, res.disasm.c_str());
+                return 1;
+            }
+        }
+
+        // 7c. Soundness: wrapping 32-bit user arithmetic (iadd without nuw) MUST NOT fold into
+        //     GFX12 global_load offset:16 (must preserve 32-bit wrap at 0xFFFFFFF0u + 16u == 0u).
+        {
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "ssbo_wrap_sound");
+            b.shader->info.internal = false;
+            b.shader->info.workgroup_size[0] = 64;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+            nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *idx_buf = make_res(b, 2u);
+            nir_def *src = make_res(b, 0u);
+            nir_def *dst = make_res(b, 1u);
+            nir_def *raw_off = nir_load_ssbo(&b, 1, 32, idx_buf, nir_ishl_imm(&b, gid, 2), .align_mul = 4);
+            // Deliberately non-nuw 32-bit addition: raw_off may be 0xFFFFFFF0u.
+            nir_def *wrapped_off = nir_iadd(&b, raw_off, nir_imm_int(&b, 16));
+            nir_def *val = nir_load_ssbo(&b, 1, 32, src, wrapped_off, .align_mul = 4);
+            nir_store_ssbo(&b, val, dst, nir_ishl_imm(&b, gid, 2), .write_mask = 1, .align_mul = 4);
+
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = true;
+            gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+            ralloc_free(b.shader);
+            if (!res.ok || res.disasm.find("offset:16") != std::string::npos ||
+                res.live_buffer_mask != 0x7u || res.written_buffer_mask != 0x2u) {
+                std::fprintf(stderr,
+                             "FAIL: %s wrapping 32-bit arithmetic soundness: ok=%d off16=%d live=0x%x wr=0x%x\n%s\n",
+                             family_name, res.ok, res.disasm.find("offset:16") != std::string::npos,
+                             res.live_buffer_mask, res.written_buffer_mask, res.disasm.c_str());
+                return 1;
+            }
+        }
+
+        // 7d. Post-NIR buffer mask fail-closed contracts: dead-branch store eliminated by DCE,
+        //     SSBO atomic sets written bit, pointer/heap/dynamic-slot fail closed to 0x7FFFFFFFu.
+        {
+            static constexpr uint32_t kAllBufs = 0x7FFFFFFFu;
+            gm_aco_compute_compile_options copts;
+            copts.family = family;
+            copts.enable_inline_buffer_sgprs = true;
+            copts.record_asm = false;
+
+            // Dead-branch store to slot 0 + atomic on slot 3 -> live={0,1,3}=0xb, written={1,3}=0xa.
+            {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "mask_dce_atomic");
+                b.shader->info.workgroup_size[0] = 64;
+                nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+                nir_def *off = nir_ishl_imm(&b, gid, 2);
+                nir_def *v = nir_load_ssbo(&b, 1, 32, make_res(b, 0u), off, .align_mul = 4);
+                nir_if *dead_if = nir_push_if(&b, nir_imm_false(&b));
+                nir_store_ssbo(&b, v, make_res(b, 0u), off, .write_mask = 1, .align_mul = 4);
+                nir_pop_if(&b, dead_if);
+                nir_def *old = nir_ssbo_atomic(&b, 32, make_res(b, 3u), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                               .atomic_op = nir_atomic_op_iadd);
+                nir_store_ssbo(&b, nir_iadd(&b, v, old), make_res(b, 1u), off, .write_mask = 1, .align_mul = 4);
+                gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+                ralloc_free(b.shader);
+                if (!res.ok || res.live_buffer_mask != 0xBu || res.written_buffer_mask != 0xAu) {
+                    std::fprintf(stderr, "FAIL: %s mask DCE+atomic: ok=%d live=0x%x wr=0x%x\n",
+                                 family_name, res.ok, res.live_buffer_mask, res.written_buffer_mask);
+                    return 1;
+                }
+            }
+
+            // Global pointer read (no global write) + SSBO write slot 1 -> live=0x7FFFFFFF, written=0x2.
+            {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "mask_ptr_read");
+                b.shader->info.workgroup_size[0] = 64;
+                nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+                nir_def *va = nir_load_ssbo(&b, 1, 64, make_res(b, 0u), nir_imm_int(&b, 0), .align_mul = 8);
+                nir_def *val = nir_load_global(&b, 1, 32, va, .align_mul = 4);
+                nir_store_ssbo(&b, val, make_res(b, 1u), nir_ishl_imm(&b, gid, 2), .write_mask = 1, .align_mul = 4);
+                gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+                ralloc_free(b.shader);
+                if (!res.ok || res.live_buffer_mask != kAllBufs || res.written_buffer_mask != 0x2u) {
+                    std::fprintf(stderr, "FAIL: %s mask ptr read: ok=%d live=0x%x wr=0x%x\n",
+                                 family_name, res.ok, res.live_buffer_mask, res.written_buffer_mask);
+                    return 1;
+                }
+            }
+
+            // Global pointer write -> BOTH live and written fail closed to 0x7FFFFFFF.
+            {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "mask_ptr_write");
+                b.shader->info.workgroup_size[0] = 64;
+                nir_def *va = nir_load_ssbo(&b, 1, 64, make_res(b, 0u), nir_imm_int(&b, 0), .align_mul = 8);
+                nir_store_global(&b, nir_imm_int(&b, 42), va, .write_mask = 1, .align_mul = 4);
+                gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+                ralloc_free(b.shader);
+                if (!res.ok || res.live_buffer_mask != kAllBufs || res.written_buffer_mask != kAllBufs) {
+                    std::fprintf(stderr, "FAIL: %s mask ptr write: ok=%d live=0x%x wr=0x%x\n",
+                                 family_name, res.ok, res.live_buffer_mask, res.written_buffer_mask);
+                    return 1;
+                }
+            }
+
+            // Tier-2 resource heap image access (desc_set=2) -> BOTH fail closed to 0x7FFFFFFF.
+            {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "mask_tier2_heap");
+                b.shader->info.workgroup_size[0] = 64;
+                nir_def *gid = nir_load_global_invocation_id(&b, 32);
+                nir_def *h = nir_vulkan_resource_index(&b, 1, 32, nir_imm_int(&b, 0), .desc_set = 2, .binding = 0);
+                nir_def *px = nir_bindless_image_load(&b, 4, 32, h,
+                                                      nir_vec4(&b, nir_channel(&b, gid, 0), nir_channel(&b, gid, 1),
+                                                               nir_imm_int(&b, 0), nir_imm_int(&b, 0)),
+                                                      nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                                      .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+                nir_store_ssbo(&b, nir_channel(&b, px, 0), make_res(b, 1u),
+                               nir_ishl_imm(&b, nir_channel(&b, gid, 0), 2), .write_mask = 1, .align_mul = 4);
+                gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+                ralloc_free(b.shader);
+                if (!res.ok || res.live_buffer_mask != kAllBufs || res.written_buffer_mask != kAllBufs) {
+                    std::fprintf(stderr, "FAIL: %s mask tier2 heap: ok=%d live=0x%x wr=0x%x\n",
+                                 family_name, res.ok, res.live_buffer_mask, res.written_buffer_mask);
+                    return 1;
+                }
+            }
+
+            // Dynamic desc_set=0 buffer slot -> BOTH fail closed to 0x7FFFFFFF.
+            {
+                nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_opts, "mask_dyn_slot");
+                b.shader->info.workgroup_size[0] = 64;
+                nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+                nir_def *dyn_h = nir_vulkan_resource_index(&b, 1, 32, nir_iand_imm(&b, gid, 3), .desc_set = 0, .binding = 0);
+                nir_def *v = nir_load_ssbo(&b, 1, 32, dyn_h, nir_imm_int(&b, 0), .align_mul = 4);
+                nir_store_ssbo(&b, v, make_res(b, 1u), nir_ishl_imm(&b, gid, 2), .write_mask = 1, .align_mul = 4);
+                gm_aco_compiled_shader res = gm_mesa_compile_compute_nir_gfx12(b.shader, &rad_info, copts);
+                ralloc_free(b.shader);
+                if (!res.ok || res.live_buffer_mask != kAllBufs || res.written_buffer_mask != kAllBufs) {
+                    std::fprintf(stderr, "FAIL: %s mask dyn slot: ok=%d live=0x%x wr=0x%x\n",
+                                 family_name, res.ok, res.live_buffer_mask, res.written_buffer_mask);
+                    return 1;
+                }
+            }
+        }
+
+        std::printf("PASS [%s SSBO vec/offset + post-NIR buffer masks]: b128/b64+offset:16=OK, wrap=sound, masks+fail-closed=OK\n",
+                    family_name);
+    }
+
     return 0;
 }
 

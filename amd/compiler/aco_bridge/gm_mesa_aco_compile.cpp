@@ -1680,7 +1680,8 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
     * unaligned dispatch (COMPUTE_NUM_THREAD_X < wave_size); setting uses_full_subgroups=true
     * lets ACO assume EXEC==-1 at entry and re-enable inactive lanes on control-flow merges. */
    aco_info.cs.uses_full_subgroups =
-       !nir->info.internal && !nir->info.workgroup_size_variable &&
+       (!nir->info.internal || nir->info.cs.has_cooperative_matrix) &&
+       !nir->info.workgroup_size_variable &&
        (wg_size > 0 && (wg_size % wave_size) == 0);
 
    void *raw_out = nullptr;
@@ -1774,6 +1775,38 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
       gargs.uses_stage_table = true;
    }
 
+   /* Vectorize adjacent 32-bit SSBO/UBO loads & stores BEFORE descriptor lowering
+    * wraps offsets in u2u64 (which otherwise blocks vectorization without nuw).
+    * Keep bounds_checked_modes=0 because SSBO/UBO lower to 64-bit global_load/store
+    * with no V# hardware bounds clamp (so never hoist across bounds guards). */
+   if (gm_mesa_opt_env_enabled("GARNET_SSBO_VECTORIZE", "GARNET_NO_SSBO_VECTORIZE")) {
+      /* Preserve clean mul-add chains on shared deref indices before nir_opt_algebraic
+       * turns ushr(ishl(x, sh), sh) into iand (needed by nir_opt_shared_vars_to_subgroup). */
+      fold_shared_deref_ushr_indices(nir);
+      bool pre_ssbo_progress = true;
+      for (int iter = 0; pre_ssbo_progress && iter < 4; ++iter) {
+         pre_ssbo_progress = false;
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(pre_ssbo_progress, nir, nir_opt_copy_prop);
+         NIR_PASS(pre_ssbo_progress, nir, nir_opt_constant_folding);
+         NIR_PASS(pre_ssbo_progress, nir, nir_opt_algebraic);
+         NIR_PASS(pre_ssbo_progress, nir, nir_opt_cse);
+      }
+      struct ac_nir_config ssbo_ac_cfg = {rad_info->gfx_level, true};
+      nir_load_store_vectorize_options ssbo_vec_opts = {};
+      ssbo_vec_opts.modes = static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_ubo);
+      ssbo_vec_opts.callback = ac_nir_mem_vectorize_callback;
+      ssbo_vec_opts.cb_data = &ssbo_ac_cfg;
+      ssbo_vec_opts.bounds_checked_modes = static_cast<nir_variable_mode>(0);
+      bool ssbo_vec_progress = false;
+      NIR_PASS(ssbo_vec_progress, nir, nir_opt_load_store_vectorize, &ssbo_vec_opts);
+      if (ssbo_vec_progress) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
    gm_mesa_lower_stage_table_descriptors_ex(nir, &gargs, opts.tier2_desc_heap_count);
 
    gm_aco_compute_compile_options inner_opts = opts;
@@ -1793,6 +1826,8 @@ gm_mesa_compile_compute_nir_gfx12(nir_shader *nir,
    result.uses_buffer_lengths = gargs.uses_buffer_lengths;
    result.reads_memory_pointers = gargs.reads_memory_pointers;
    result.writes_memory_pointers = gargs.writes_memory_pointers;
+   result.live_buffer_mask = gargs.live_buffer_mask;
+   result.written_buffer_mask = gargs.written_buffer_mask;
    result.uses_grid_tiles = uses_grid_tiles;
    result.has_partial_tg_guard = has_partial_tg;
    if (opts.fold_indirect_grid)

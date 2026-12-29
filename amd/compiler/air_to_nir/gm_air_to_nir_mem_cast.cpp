@@ -248,6 +248,18 @@ static uint32_t shared_align_mul(const PointerRef &ptr, nir_def *off,
     return std::min(req, std::max(eb, std::min(base_align, off_align)));
 }
 
+/* Mark positive constant GEP byte offsets nuw ONLY when the base offset is
+ * provably non-negative (or an unsigned Metal buffer offset), so u2u64 lowering
+ * folds struct-field / constant element offsets into GFX12 global_load offset:N
+ * without altering wrapping 32-bit user arithmetic or negative GlobalAddr GEPs. */
+static nir_def *gep_add_const_offset(nir_builder *b, nir_def *off, int64_t delta, bool nuw_safe) {
+    if (delta == 0) return off ? off : nir_imm_int(b, 0);
+    if (!off) return nir_imm_int(b, static_cast<int>(delta));
+    if (nuw_safe && delta > 0 && delta <= 0x7FFFFFFFll)
+        return nir_iadd_imm_nuw(b, off, static_cast<uint32_t>(delta));
+    return nir_iadd_imm(b, off, static_cast<int>(delta));
+}
+
 bool AirToNirLowerer::compute_gep(const AirFunction &fn, const std::unordered_map<uint32_t, AirVal> &vals, const PointerRef &base, uint32_t src_elem_tid, const std::vector<uint32_t> &idx_val_ids, uint32_t result_ptr_tid, AirVal &out) {
         PointerRef pr = base;
         nir_def *off = pr.byte_offset ? pr.byte_offset : nir_imm_int(&b_, 0);
@@ -255,23 +267,54 @@ bool AirToNirLowerer::compute_gep(const AirFunction &fn, const std::unordered_ma
         if (!pr.byte_offset || (eval_const_u64(pr.byte_offset, init_bo) && init_bo == 0)) {
             pr.byte_offset_unsigned = true;
         }
+        const bool is_buf_ptr = (pr.kind == PtrKind::DeviceBuffer || pr.kind == PtrKind::ConstantBuffer);
         uint32_t cur_tid = src_elem_tid;
 
         for (size_t i = 0; i < idx_val_ids.size(); ++i) {
             AirVal iv = get_val(fn, vals, idx_val_ids[i]);
             nir_def *idx32 = as_i32_sext(iv.ssa);
+            const AirConstant *ic = cur_mod_->lookup_constant(&fn, idx_val_ids[i]);
             if (i == 0) {
                 const uint32_t stride = cur_mod_->type_size_bytes(cur_tid);
                 if (stride > 0) {
-                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, idx_val_ids[i]);
                     if (ic && (ic->kind == ValueKind::ConstNull || (ic->kind == ValueKind::ConstInt && ic->int_val == 0))) {
                         // offset += 0
                     } else if (ic && ic->kind == ValueKind::ConstInt) {
                         if (ic->int_val < 0) pr.byte_offset_unsigned = false;
-                        off = nir_iadd_imm(&b_, off, static_cast<int>(ic->int_val * stride));
+                        const bool nuw_ok = pr.byte_offset_unsigned || is_buf_ptr;
+                        off = gep_add_const_offset(&b_, off, ic->int_val * static_cast<int64_t>(stride), nuw_ok);
                     } else {
                         if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
-                        off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+                        /* Preserve 64-bit pointer arithmetic `base64 + const_c` (e.g. clang
+                         * GEP on `(size_t)idx + k`) by peeling the positive constant element
+                         * offset as a nuw byte add instead of losing it to 32-bit truncation. */
+                        bool peeled_64_const = false;
+                        if (iv.ssa && iv.ssa->bit_size == 64 && iv.ssa->num_components == 1 &&
+                            (pr.byte_offset_unsigned || is_buf_ptr) &&
+                            nir_def_instr(iv.ssa)->type == nir_instr_type_alu) {
+                            nir_alu_instr *alu = nir_def_as_alu(iv.ssa);
+                            if (alu->op == nir_op_iadd) {
+                                nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+                                nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+                                if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1))
+                                    std::swap(s0, s1);
+                                if (nir_scalar_is_const(s1) && s0.def) {
+                                    const int64_t c = nir_scalar_as_int(s1);
+                                    const int64_t delta = c * static_cast<int64_t>(stride);
+                                    if (c > 0 && delta > 0 && delta <= 0x7FFFFFFFll) {
+                                        nir_def *b64 = (s0.def->num_components == 1 && s0.comp == 0)
+                                                           ? s0.def
+                                                           : nir_mov_scalar(&b_, s0);
+                                        off = nir_iadd(&b_, off, nir_imul_imm(&b_, as_i32_sext(b64), static_cast<int>(stride)));
+                                        off = gep_add_const_offset(&b_, off, delta, true);
+                                        peeled_64_const = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!peeled_64_const) {
+                            off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+                        }
                     }
                 }
             } else {
@@ -281,21 +324,35 @@ bool AirToNirLowerer::compute_gep(const AirFunction &fn, const std::unordered_ma
                     const uint32_t esz = cur_mod_->type_size_bytes(ct.elem_type);
                     const uint32_t eal = cur_mod_->type_align_bytes(ct.elem_type);
                     const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
-                    if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
-                    off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+                    if (ic && ic->kind == ValueKind::ConstInt) {
+                        if (ic->int_val < 0) pr.byte_offset_unsigned = false;
+                        off = gep_add_const_offset(&b_, off, ic->int_val * static_cast<int64_t>(stride),
+                                                   pr.byte_offset_unsigned || is_buf_ptr);
+                    } else {
+                        if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
+                        off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+                    }
                     cur_tid = ct.elem_type;
                 } else if (ct.kind == TypeKind::Vector) {
                     const uint32_t stride = cur_mod_->type_size_bytes(ct.elem_type);
-                    if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
-                    off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+                    if (ic && ic->kind == ValueKind::ConstInt) {
+                        if (ic->int_val < 0) pr.byte_offset_unsigned = false;
+                        off = gep_add_const_offset(&b_, off, ic->int_val * static_cast<int64_t>(stride),
+                                                   pr.byte_offset_unsigned || is_buf_ptr);
+                    } else {
+                        if (!is_nonneg_gep_index(iv.ssa)) pr.byte_offset_unsigned = false;
+                        off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+                    }
                     cur_tid = ct.elem_type;
                 } else if (ct.kind == TypeKind::Struct) {
-                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, idx_val_ids[i]);
                     const uint32_t fi = (ic && ic->kind == ValueKind::ConstInt)
                                             ? static_cast<uint32_t>(ic->int_val)
                                             : 0;
                     const uint32_t foff = cur_mod_->struct_field_offset(cur_tid, fi);
-                    if (foff > 0) off = nir_iadd_imm(&b_, off, static_cast<int>(foff));
+                    if (foff > 0) {
+                        off = gep_add_const_offset(&b_, off, static_cast<int64_t>(foff),
+                                                   pr.byte_offset_unsigned || is_buf_ptr);
+                    }
                     if (fi < ct.fields.size()) cur_tid = ct.fields[fi];
                 }
             }
@@ -628,12 +685,13 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
         if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Struct) {
             out.is_agg = true;
             const AirType &st = cur_mod_->types[res_tid];
+            const bool nuw_ok = ptr.byte_offset_unsigned ||
+                                ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer;
             for (uint32_t fi = 0; fi < st.fields.size(); ++fi) {
                 PointerRef fp = ptr;
                 const uint32_t foff = cur_mod_->struct_field_offset(res_tid, fi);
                 if (foff > 0) {
-                    fp.byte_offset = fp.byte_offset ? nir_iadd_imm(&b_, fp.byte_offset, static_cast<int>(foff))
-                                                    : nir_imm_int(&b_, static_cast<int>(foff));
+                    fp.byte_offset = gep_add_const_offset(&b_, fp.byte_offset, static_cast<int64_t>(foff), nuw_ok);
                 }
                 AirVal fv;
                 if (!lower_load(fp, st.fields[fi], 1, fv, 0u, extra_access)) return false;
@@ -649,11 +707,13 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
             const uint32_t eal = (at.kind == TypeKind::Vector) ? 1u : cur_mod_->type_align_bytes(at.elem_type);
             const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+            const bool nuw_ok = ptr.byte_offset_unsigned ||
+                                ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count); ++ei) {
                 PointerRef ep = ptr;
                 if (ei * stride > 0) {
-                    ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(ei * stride))
-                                                    : nir_imm_int(&b_, static_cast<int>(ei * stride));
+                    ep.byte_offset = gep_add_const_offset(
+                        &b_, ep.byte_offset, static_cast<int64_t>(ei * stride), nuw_ok);
                 }
                 AirVal ev;
                 if (!lower_load(ep, at.elem_type, 1, ev, 0u, extra_access)) return false;
@@ -1454,12 +1514,15 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
             if (!lane) return fail(GM_AIR_ERR_UNSUPPORTED_OPCODE, "store of a matrix without elements");
             if (!to_matrices) {
+                const bool nuw_ok = ptr.byte_offset_unsigned ||
+                                    ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer;
                 for (unsigned i = 0; i < 2; ++i) {
                     AirVal element;
                     element.type_id = cur_mod_->types[val.type_id].elem_type;
                     element.ssa = nir_channel(&b_, lane, i);
                     PointerRef at = ptr;
-                    at.byte_offset = nir_iadd_imm(&b_, off, i * lane->bit_size / 8);
+                    at.byte_offset = gep_add_const_offset(
+                        &b_, off, static_cast<int64_t>(i * lane->bit_size / 8), nuw_ok);
                     if (!lower_store(at, element, lane->bit_size / 8, extra_access)) return false;
                 }
                 return true;
@@ -1486,12 +1549,13 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
         }
         if (val.is_agg && val.type_id < cur_mod_->types.size() && cur_mod_->types[val.type_id].kind == TypeKind::Struct) {
             const AirType &st = cur_mod_->types[val.type_id];
+            const bool nuw_ok = ptr.byte_offset_unsigned ||
+                                ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer;
             for (uint32_t fi = 0; fi < st.fields.size() && fi < val.agg.size(); ++fi) {
                 PointerRef fp = ptr;
                 const uint32_t foff = cur_mod_->struct_field_offset(val.type_id, fi);
                 if (foff > 0) {
-                    fp.byte_offset = fp.byte_offset ? nir_iadd_imm(&b_, fp.byte_offset, static_cast<int>(foff))
-                                                    : nir_imm_int(&b_, static_cast<int>(foff));
+                    fp.byte_offset = gep_add_const_offset(&b_, fp.byte_offset, static_cast<int64_t>(foff), nuw_ok);
                 }
                 if (!lower_store(fp, val.agg[fi], 1, extra_access)) return false;
             }
@@ -1503,11 +1567,13 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
             const uint32_t eal = (at.kind == TypeKind::Vector) ? 1u : cur_mod_->type_align_bytes(at.elem_type);
             const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+            const bool nuw_ok = ptr.byte_offset_unsigned ||
+                                ptr.kind == PtrKind::DeviceBuffer || ptr.kind == PtrKind::ConstantBuffer;
             for (uint32_t ei = 0; ei < static_cast<uint32_t>(at.count) && ei < val.agg.size(); ++ei) {
                 PointerRef ep = ptr;
                 if (ei * stride > 0) {
-                    ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(ei * stride))
-                                                    : nir_imm_int(&b_, static_cast<int>(ei * stride));
+                    ep.byte_offset = gep_add_const_offset(
+                        &b_, ep.byte_offset, static_cast<int64_t>(ei * stride), nuw_ok);
                 }
                 if (!lower_store(ep, val.agg[ei], 1, extra_access)) return false;
             }

@@ -2344,8 +2344,63 @@ test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *tar
       }
    }
 
+   /* Verify numerical accuracy of zero-mean RNA-hi + trunc-lo 3-term BF16 split
+    * across signed Gaussian, all-positive ReLU (zero bias!), exact BF16, and +-0.0. */
+   {
+      auto split_bf16 = [](float x, float &hi_out, float &lo_out) {
+         uint32_t u = 0u;
+         std::memcpy(&u, &x, sizeof(u));
+         const uint32_t r = u + 0x8000u;
+         const uint32_t hi_u = r & 0xFFFF0000u;
+         std::memcpy(&hi_out, &hi_u, sizeof(hi_out));
+         const float s = x - hi_out;
+         uint32_t su = 0u;
+         std::memcpy(&su, &s, sizeof(su));
+         const uint32_t lo_u = su & 0xFFFF0000u;
+         std::memcpy(&lo_out, &lo_u, sizeof(lo_out));
+      };
+      float hi0 = 0.0f, lo0 = 0.0f;
+      split_bf16(0.0f, hi0, lo0);
+      if (hi0 != 0.0f || lo0 != 0.0f) return 1;
+      split_bf16(-0.0f, hi0, lo0);
+      if (hi0 != 0.0f || lo0 != 0.0f) return 1;
+      split_bf16(1.5f, hi0, lo0);
+      if (hi0 != 1.5f || lo0 != 0.0f) return 1;
+
+      uint32_t rng = 0x13579BDFu;
+      auto next_f = [&]() -> float {
+         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+         return (static_cast<float>(rng & 0xFFFFFFu) / 16777216.0f) * 2.0f - 1.0f;
+      };
+      double max_rel = 0.0;
+      for (int mode = 0; mode < 2; ++mode) {
+         for (int trial = 0; trial < 64; ++trial) {
+            double ref = 0.0, acc = 0.0, norm = 0.0;
+            for (int k = 0; k < 576; ++k) {
+               float a = next_f();
+               if (mode == 1 && a < 0.0f) a = 0.0f; /* ReLU activations */
+               float b = next_f();
+               float ahi, alo, bhi, blo;
+               split_bf16(a, ahi, alo);
+               split_bf16(b, bhi, blo);
+               ref += static_cast<double>(a) * static_cast<double>(b);
+               acc += static_cast<double>(ahi) * static_cast<double>(bhi) +
+                      static_cast<double>(ahi) * static_cast<double>(blo) +
+                      static_cast<double>(alo) * static_cast<double>(bhi);
+               norm += std::fabs(static_cast<double>(a) * static_cast<double>(b));
+            }
+            const double rel = std::fabs(acc - ref) / (norm > 1.0 ? norm : 1.0);
+            if (rel > max_rel) max_rel = rel;
+         }
+      }
+      if (max_rel > 5e-5) {
+         std::fprintf(stderr, "FAIL(%s): split BF16 accuracy rel_err=%.6g > 5e-5\n", target_name, max_rel);
+         return 1;
+      }
+   }
+
    for (int split = 0; split <= 1; ++split) {
-      const uint32_t expected_lds = split ? 8192u : 5376u;
+      const uint32_t expected_lds = split ? 8192u : 5120u;
       for (uint32_t conv_path = 0u; conv_path <= 2u; ++conv_path) {
          for (uint32_t epi = 0u; epi <= 6u; ++epi) {
             gm_mps_nhwc_conv2d_wmma_key key{};
@@ -2354,7 +2409,11 @@ test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *tar
             key.epilogue = epi;
             GmAcoComputeResult res = gm_meta_compile_mps_nhwc_conv2d_wmma(family, key, mopts);
             const size_t wmma_cnt = count_substr(res.disasm, "v_wmma_f32_16x16x16_bf16");
+            const size_t ds_u16_cnt = count_substr(res.disasm, "ds_read_u16");
+            const size_t ds_b64_cnt = count_substr(res.disasm, "ds_read_b64");
+            const size_t bfe_cnt = count_substr(res.disasm, "v_bfe_u32");
             const size_t min_wmma = split ? 12u : 4u;
+            const size_t min_b64 = split ? 16u : 8u;
             const bool need_exp = (epi == 6u);
             const bool has_exp = (res.disasm.find("v_exp_f32") != std::string::npos);
             const bool has_vec4_load = (res.disasm.find("global_load_dwordx4") != std::string::npos);
@@ -2362,14 +2421,17 @@ test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *tar
             if (!res.ok || res.wave_size != 32u || res.config.lds_size < expected_lds ||
                 res.config.lds_size > expected_lds + 512u || res.config.num_vgprs > 96u ||
                 res.config.scratch_bytes_per_wave != 0u || res.config.spilled_vgprs != 0u ||
-                wmma_cnt < min_wmma || !has_vec4_load || !has_vec4_store || (need_exp && !has_exp)) {
+                wmma_cnt < min_wmma || ds_u16_cnt != 0u || ds_b64_cnt < min_b64 || bfe_cnt > 2u ||
+                !has_vec4_load || !has_vec4_store || (need_exp && !has_exp)) {
                std::fprintf(stderr,
                             "FAIL(%s): mps_nhwc_conv2d split=%d p=%u e=%u ok=%d wave=%u lds=%u "
-                            "vgpr=%u scratch=%u spV=%u wmma=%zu v4ld=%d v4st=%d exp=%d err=%s\n",
+                            "vgpr=%u scratch=%u spV=%u wmma=%zu u16=%zu b64=%zu bfe=%zu "
+                            "v4ld=%d v4st=%d exp=%d err=%s\n",
                             target_name, split, conv_path, epi, (int)res.ok, res.wave_size,
                             res.config.lds_size, res.config.num_vgprs,
                             res.config.scratch_bytes_per_wave, res.config.spilled_vgprs,
-                            wmma_cnt, (int)has_vec4_load, (int)has_vec4_store, (int)has_exp,
+                            wmma_cnt, ds_u16_cnt, ds_b64_cnt, bfe_cnt,
+                            (int)has_vec4_load, (int)has_vec4_store, (int)has_exp,
                             res.error.c_str());
                return 1;
             }
@@ -2435,6 +2497,9 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
    AirType t_pv2i32_c; t_pv2i32_c.kind = TypeKind::Pointer; t_pv2i32_c.elem_type = 14; t_pv2i32_c.addr_space = 2; add_ty(t_pv2i32_c);
    AirType t_i16; t_i16.kind = TypeKind::Integer; t_i16.bit_width = 16; add_ty(t_i16);
    AirType t_pi16_c; t_pi16_c.kind = TypeKind::Pointer; t_pi16_c.elem_type = 16; t_pi16_c.addr_space = 2; add_ty(t_pi16_c);
+   AirType t_arr4f32; t_arr4f32.kind = TypeKind::Array; t_arr4f32.elem_type = 2; t_arr4f32.count = 4; add_ty(t_arr4f32);
+   AirType t_parr4f32_p; t_parr4f32_p.kind = TypeKind::Pointer; t_parr4f32_p.elem_type = 18; t_parr4f32_p.addr_space = 0; add_ty(t_parr4f32_p);
+   AirType t_pf32_p; t_pf32_p.kind = TypeKind::Pointer; t_pf32_p.elem_type = 2; t_pf32_p.addr_space = 0; add_ty(t_pf32_p);
    mod.precompute_type_layouts();
 
    auto add_decl = [&](const char *name, uint32_t fnty) -> uint32_t {
@@ -2711,6 +2776,55 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
       const uint32_t p1 = emit(std::move(m1));
       AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = data_val_ty; fa.opcode = 0; fa.operands = {p0, p1};
       val = emit(std::move(fa));
+   } else if ((tc.extra_mode == 7u || tc.extra_mode == 8u) && !tc.bad_fp16) {
+      /* Dynamically indexed alloca [4 x float] (nir_var_function_temp) feeding 2x fmul:
+       * extra_mode==7 stores clean src/wt -> must PROVE; extra_mode==8 stores bias -> must REJECT. */
+      const uint32_t idx1 = emit_iadd(acc_idx, add_ci32(1u));
+      const uint32_t sv1 = load_data(v_src, idx1, data_ptr_ty, data_val_ty);
+      const uint32_t wv1 = load_data(v_wt, idx1, data_ptr_ty, data_val_ty);
+      AirInst mask_i; mask_i.kind = InstKind::BinOp; mask_i.type_id = 1; mask_i.opcode = 10; /* AND */
+      mask_i.operands = {acc_idx, add_ci32(3u)};
+      const uint32_t dyn_i = emit(std::move(mask_i));
+      AirInst al_s; al_s.kind = InstKind::Alloca; al_s.type_id = 19; al_s.aux_type_id = 18;
+      al_s.alignment = 4; al_s.operands = {add_ci32(1u)};
+      const uint32_t arr_s = emit(std::move(al_s));
+      AirInst al_w; al_w.kind = InstKind::Alloca; al_w.type_id = 19; al_w.aux_type_id = 18;
+      al_w.alignment = 4; al_w.operands = {add_ci32(1u)};
+      const uint32_t arr_w = emit(std::move(al_w));
+      auto arr_store = [&](uint32_t arr, uint32_t idx, uint32_t v) {
+         AirInst g; g.kind = InstKind::Gep; g.type_id = 20; g.aux_type_id = 18;
+         g.operands = {arr, add_ci32(0u), idx};
+         const uint32_t ep_p = emit(std::move(g));
+         AirInst st_i; st_i.kind = InstKind::Store; st_i.type_id = 0; st_i.alignment = 4;
+         st_i.operands = {ep_p, v};
+         emit(std::move(st_i));
+      };
+      auto arr_load = [&](uint32_t arr, uint32_t idx) -> uint32_t {
+         AirInst g; g.kind = InstKind::Gep; g.type_id = 20; g.aux_type_id = 18;
+         g.operands = {arr, add_ci32(0u), idx};
+         const uint32_t ep_p = emit(std::move(g));
+         AirInst ld_i; ld_i.kind = InstKind::Load; ld_i.type_id = 2; ld_i.alignment = 4;
+         ld_i.operands = {ep_p};
+         return emit(std::move(ld_i));
+      };
+      arr_store(arr_s, add_ci32(0u), sv);
+      arr_store(arr_s, add_ci32(1u), sv1);
+      const uint32_t dirty_v = (tc.extra_mode == 8u && v_bias != 0u) ? load_data(v_bias, acc_idx, 4u, 2u) : wv;
+      arr_store(arr_w, add_ci32(0u), dirty_v);
+      arr_store(arr_w, add_ci32(1u), wv1);
+      const uint32_t ts0 = arr_load(arr_s, dyn_i);
+      const uint32_t tw0 = arr_load(arr_w, dyn_i);
+      AirInst dyn_i1_op; dyn_i1_op.kind = InstKind::BinOp; dyn_i1_op.type_id = 1; dyn_i1_op.opcode = 12; /* XOR */
+      dyn_i1_op.operands = {dyn_i, add_ci32(1u)};
+      const uint32_t dyn_i1 = emit(std::move(dyn_i1_op));
+      const uint32_t ts1 = arr_load(arr_s, dyn_i1);
+      const uint32_t tw1 = arr_load(arr_w, dyn_i1);
+      AirInst m0; m0.kind = InstKind::BinOp; m0.type_id = 2; m0.opcode = 2; m0.operands = {ts0, tw0};
+      const uint32_t p0 = emit(std::move(m0));
+      AirInst m1; m1.kind = InstKind::BinOp; m1.type_id = 2; m1.opcode = 2; m1.operands = {ts1, tw1};
+      const uint32_t p1 = emit(std::move(m1));
+      AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = 2; fa.opcode = 0; fa.operands = {p0, p1};
+      val = emit(std::move(fa));
    } else {
       AirInst fmul; fmul.kind = InstKind::BinOp; fmul.type_id = data_val_ty; fmul.opcode = 2; /* FMul */
       fmul.operands = {sv, wv};
@@ -2844,6 +2958,7 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
        {"sig_b_kxk_no_kh_load",   kRaw,       2, 2, 2, true,  5, true,  false, false, false, false, false, false, true,  false, true,  2, true},
        {"sig_b_unrolled_2x_fmul", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  3, true},
        {"sig_b_1x1_with_kw_wsk",  kRaw,       2, 1, 1, false, 5, true,  false, false, false, false, false, false, true,  false, true,  6, true},
+       {"sig_b_alloca_temp_2xfm", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  7, true},
        /* Negative fail-closed cases */
        {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false, 0, false},
        {"neg_no_simd32",          kRaw,       1, 1, 0, false, 5, false, false, false, false, false, false, false, false, false, false, 0, false},
@@ -2855,6 +2970,7 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
        {"neg_extra_slot",         kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, false, true,  false, false, false, 0, false},
        {"neg_epilogue_scale_fmul",kRaw,       2, 2, 1, false, 5, true,  false, false, false, false, false, false, false, false, false, 4, false},
        {"neg_epilogue_se_res_mul",kRaw,       3, 2, 4, false, 5, true,  false, false, false, false, false, false, false, false, false, 5, false},
+       {"neg_alloca_temp_bias_m", kRaw,       2, 2, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true,  8, false},
    };
    for (const auto &tc : cases) {
       if (run_mps_prover_case(nir_opts, tc) != 0)

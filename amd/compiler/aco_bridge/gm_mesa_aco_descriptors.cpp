@@ -21,23 +21,41 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
 
    const bool compact_inline =
        gm_mesa_opt_env_enabled("GARNET_COMPACT_INLINE_SLOTS", "GARNET_NO_COMPACT_INLINE_SLOTS");
+   static constexpr uint32_t kAllBufferSlotsMask = (1u << gm::air::kGmStageTableSlot) - 1u;
    uint32_t used_buf_mask = 0;
+   uint32_t live_buf_mask = 0;
+   uint32_t written_buf_mask = 0;
+   bool dynamic_buf_slot = false;
    bool uses_stage_table = false;
    bool uses_tier2_heap = false;
    bool uses_tg_size = false;
 
-   auto record_buffer_handle = [&](nir_def *handle) {
+   auto record_buffer_handle = [&](nir_def *handle, bool is_write, bool allow_inline = true) {
       uint32_t desc_set = 0;
       nir_def *slot = nullptr;
-      if (!decode_vulkan_res_index(handle, desc_set, slot))
+      if (!decode_vulkan_res_index(handle, desc_set, slot)) {
+         dynamic_buf_slot = true;
+         uses_stage_table = true;
          return;
-      if (desc_set == 0u && nir_src_is_const(nir_src_for_ssa(slot))) {
-         const uint32_t s = nir_src_as_uint(nir_src_for_ssa(slot));
-         const uint32_t max_slot =
-             compact_inline ? gm::air::kGmStageTableSlot : kGmGfx12MaxInlineBuffers;
-         if (s < max_slot && enable_inline_buffers) {
-            used_buf_mask |= (1u << s);
-            return;
+      }
+      if (desc_set == 0u) {
+         if (nir_src_is_const(nir_src_for_ssa(slot))) {
+            const uint32_t s = nir_src_as_uint(nir_src_for_ssa(slot));
+            if (s < gm::air::kGmStageTableSlot) {
+               live_buf_mask |= (1u << s);
+               if (is_write)
+                  written_buf_mask |= (1u << s);
+               const uint32_t max_slot =
+                   compact_inline ? gm::air::kGmStageTableSlot : kGmGfx12MaxInlineBuffers;
+               if (allow_inline && s < max_slot && enable_inline_buffers) {
+                  used_buf_mask |= (1u << s);
+                  return;
+               }
+            } else {
+               dynamic_buf_slot = true;
+            }
+         } else {
+            dynamic_buf_slot = true;
          }
       }
       uses_stage_table = true;
@@ -50,6 +68,10 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_call) {
+               dynamic_buf_slot = true;
+               continue;
+            }
             if (instr->type == nir_instr_type_tex) {
                nir_tex_instr *tex = nir_instr_as_tex(instr);
                for (unsigned i = 0; i < tex->num_srcs; ++i) {
@@ -73,17 +95,20 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
             switch (intr->intrinsic) {
             case nir_intrinsic_load_ssbo:
             case nir_intrinsic_load_ubo:
+               record_buffer_handle(intr->src[0].ssa, false);
+               break;
             case nir_intrinsic_ssbo_atomic:
             case nir_intrinsic_ssbo_atomic_swap:
             case nir_intrinsic_load_vulkan_descriptor:
-               record_buffer_handle(intr->src[0].ssa);
+               record_buffer_handle(intr->src[0].ssa, true);
                break;
             case nir_intrinsic_store_ssbo:
-               record_buffer_handle(intr->src[1].ssa);
+               record_buffer_handle(intr->src[1].ssa, true);
                break;
             case nir_intrinsic_get_ssbo_size:
                /* The full stage table must carry buffer lengths at +512 for both
                 * explicit size queries and buffer == nullptr lowering. */
+               record_buffer_handle(intr->src[0].ssa, false, /*allow_inline=*/false);
                out_args->uses_buffer_lengths = true;
                uses_stage_table = true;
                break;
@@ -121,6 +146,11 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
             case nir_intrinsic_load_global_constant:
                out_args->reads_memory_pointers = true;
                break;
+            case nir_intrinsic_rq_initialize:
+            case nir_intrinsic_rq_proceed:
+            case nir_intrinsic_rq_terminate:
+               dynamic_buf_slot = true;
+               break;
             case nir_intrinsic_load_num_subgroups:
                uses_tg_size = true;
                break;
@@ -155,6 +185,13 @@ gm_mesa_build_gfx12_compute_args(const nir_shader *nir,
    out_args->num_user_sgprs = static_cast<uint8_t>(4u + 2u * n_inline);
    out_args->uses_stage_table = uses_stage_table;
    out_args->uses_tier2_heap = uses_tier2_heap;
+   const bool live_unknown =
+       dynamic_buf_slot || uses_tier2_heap ||
+       out_args->reads_memory_pointers || out_args->writes_memory_pointers;
+   const bool written_unknown =
+       dynamic_buf_slot || uses_tier2_heap || out_args->writes_memory_pointers;
+   out_args->live_buffer_mask = live_unknown ? kAllBufferSlotsMask : live_buf_mask;
+   out_args->written_buffer_mask = written_unknown ? kAllBufferSlotsMask : written_buf_mask;
 
    /* GFX12 supplies workgroup IDs in read-only TTMP9/TTMP7 without consuming SGPRs. */
    if (rad_info->gfx_level >= GFX12) {
@@ -785,6 +822,92 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                continue;
             }
 
+            auto build_buffer_global_addr = [&](nir_def *base_va, nir_def *byte_off) -> nir_def * {
+               if (byte_off->bit_size == 64)
+                  return nir_iadd(&b, base_va, byte_off);
+               /* Peel provably non-wrapping 32-bit constant byte offsets (iadd.nuw or
+                * bit-disjoint ior) outside u2u64 so post-unroll vectorization and
+                * ac_nir_lower_global_access fold them into GFX12 free 24-bit offset:N
+                * immediates without altering wrapping 32-bit user arithmetic. */
+               nir_def *dyn = byte_off;
+               uint64_t const_off = 0ull;
+               for (int depth = 0;
+                    depth < 8 && dyn && dyn->bit_size == 32 && dyn->num_components == 1;
+                    ++depth) {
+                  nir_instr *ins = nir_def_instr(dyn);
+                  if (!ins)
+                     break;
+                  if (ins->type == nir_instr_type_load_const) {
+                     const_off += nir_src_as_uint(nir_src_for_ssa(dyn));
+                     dyn = nullptr;
+                     break;
+                  }
+                  if (ins->type != nir_instr_type_alu)
+                     break;
+                  nir_alu_instr *alu = nir_instr_as_alu(ins);
+                  if (alu->op == nir_op_mov && alu->src[0].src.ssa->num_components == 1 &&
+                      alu->src[0].swizzle[0] == 0) {
+                     dyn = alu->src[0].src.ssa;
+                     continue;
+                  }
+                  if (alu->op == nir_op_iadd && alu->no_unsigned_wrap) {
+                     nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+                     nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+                     if (nir_scalar_is_const(s1)) {
+                        const_off += nir_scalar_as_uint(s1);
+                        dyn = (s0.def->num_components == 1 && s0.comp == 0) ? s0.def : nir_mov_scalar(&b, s0);
+                        continue;
+                     }
+                     if (nir_scalar_is_const(s0)) {
+                        const_off += nir_scalar_as_uint(s0);
+                        dyn = (s1.def->num_components == 1 && s1.comp == 0) ? s1.def : nir_mov_scalar(&b, s1);
+                        continue;
+                     }
+                  }
+                  if (alu->op == nir_op_ior) {
+                     nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+                     nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+                     if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1))
+                        std::swap(s0, s1);
+                     if (nir_scalar_is_const(s1)) {
+                        const uint32_t c = static_cast<uint32_t>(nir_scalar_as_uint(s1));
+                        if (c != 0u && s0.def && s0.def->bit_size == 32 &&
+                            nir_def_instr(s0.def)->type == nir_instr_type_alu) {
+                           nir_alu_instr *a0 = nir_def_as_alu(s0.def);
+                           bool disjoint = false;
+                           if (a0->op == nir_op_ishl) {
+                              nir_scalar sh = nir_scalar_resolved(a0->src[1].src.ssa, a0->src[1].swizzle[0]);
+                              if (nir_scalar_is_const(sh)) {
+                                 const uint32_t k = static_cast<uint32_t>(nir_scalar_as_uint(sh)) & 31u;
+                                 if (k > 0u && (c & (~0u << k)) == 0u)
+                                    disjoint = true;
+                              }
+                           } else if (a0->op == nir_op_iand) {
+                              nir_scalar m0 = nir_scalar_resolved(a0->src[0].src.ssa, a0->src[0].swizzle[0]);
+                              nir_scalar m1 = nir_scalar_resolved(a0->src[1].src.ssa, a0->src[1].swizzle[0]);
+                              if (nir_scalar_is_const(m0) &&
+                                  (static_cast<uint32_t>(nir_scalar_as_uint(m0)) & c) == 0u)
+                                 disjoint = true;
+                              else if (nir_scalar_is_const(m1) &&
+                                       (static_cast<uint32_t>(nir_scalar_as_uint(m1)) & c) == 0u)
+                                 disjoint = true;
+                           }
+                           if (disjoint) {
+                              const_off += c;
+                              dyn = (s0.def->num_components == 1 && s0.comp == 0) ? s0.def : nir_mov_scalar(&b, s0);
+                              continue;
+                           }
+                        }
+                     }
+                  }
+                  break;
+               }
+               nir_def *addr = dyn ? nir_iadd(&b, base_va, nir_u2u64(&b, dyn)) : base_va;
+               if (const_off != 0ull)
+                  addr = nir_iadd_imm(&b, addr, const_off);
+               return addr;
+            };
+
             if (op == nir_intrinsic_ssbo_atomic || op == nir_intrinsic_ssbo_atomic_swap) {
                uint32_t desc_set = 0;
                nir_def *slot = nullptr;
@@ -792,9 +915,7 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
                   continue;
                b.cursor = nir_before_instr(instr);
                nir_def *base_va = load_buffer_va(b, desc_set, slot);
-               nir_def *byte_off = intr->src[1].ssa;
-               nir_def *off64 = (byte_off->bit_size == 64) ? byte_off : nir_u2u64(&b, byte_off);
-               nir_def *addr = nir_iadd(&b, base_va, off64);
+               nir_def *addr = build_buffer_global_addr(base_va, intr->src[1].ssa);
                nir_def *res = nullptr;
                if (op == nir_intrinsic_ssbo_atomic) {
                   res = nir_global_atomic(&b, intr->def.bit_size, addr, intr->src[2].ssa,
@@ -825,8 +946,7 @@ gm_mesa_lower_stage_table_descriptors_ex(nir_shader *nir,
 
             b.cursor = nir_before_instr(instr);
             nir_def *base_va = load_buffer_va(b, desc_set, slot);
-            nir_def *off64 = (byte_off->bit_size == 64) ? byte_off : nir_u2u64(&b, byte_off);
-            nir_def *addr = nir_iadd(&b, base_va, off64);
+            nir_def *addr = build_buffer_global_addr(base_va, byte_off);
 
             unsigned align_mul = nir_intrinsic_align_mul(intr);
             unsigned align_off = nir_intrinsic_align_offset(intr);
