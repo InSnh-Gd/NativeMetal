@@ -221,6 +221,32 @@ nir_shader *gm_meta_build_mps_conv2d_wmma_nir(const nir_shader_compiler_options 
                                               uint32_t epilogue_mode);
 
 /*
+ * Class B: Pure-NIR GFX12 Wave32 16x16x16 WMMA implicit-GEMM NHWC Conv2D
+ * (`AMDConvolution::ndArrayConvolution2DAMD_NHWC`) with exact RNE 3-term BF16
+ * split (FP32-accurate) or 1-pass BF16 mode.
+ *
+ * Workgroup: [128, 1, 1] (4 Wave32 subgroups, 64x64 M x N tile, BK = 16).
+ * LDS:       9472 B (1-pass BF16) or 14848 B (3-term BF16 split).
+ * Inline SSBO slots (6):
+ *   0=src (FP32), 1=wt (FP32), 2=out (FP32), 3=bias (FP32), 4=res (FP32),
+ *   5=pc (128-byte push-constant parameter struct).
+ * conv_path: 0 = 1x1 NHWC GEMM, 1 = KxK (IC % 16 == 0), 2 = KxK general.
+ * epilogue:  0 = none, 1 = bias, 2 = bias+relu, 3 = bias+relu6,
+ *            4 = bias+residual, 5 = bias+relu+residual, 6 = bias+tanh-sigmoid.
+ */
+struct gm_mps_nhwc_conv2d_wmma_key {
+   bool split_bf16 = true;
+   uint32_t conv_path = 0u;
+   uint32_t epilogue = 0u;
+};
+
+nir_shader *gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *nir_opts,
+                                                   const gm_mps_nhwc_conv2d_wmma_key &key);
+gm_aco_compiled_shader gm_meta_compile_mps_nhwc_conv2d_wmma(enum radeon_family family,
+                                                            const gm_mps_nhwc_conv2d_wmma_key &key,
+                                                            const gm_meta_compile_options &opts = {});
+
+/*
  * Class A: Pure nir_builder GPU Indirect Command Buffer (ICB) PM4 expanders
  * (zero SPIR-V even at build time), matching Garnet's GFX12 ICB ABI:
  *   - "icb_expand_compute": expands NativeIcbComputeSlot (384B) + NativeIcbComputePsoMirror (64B)

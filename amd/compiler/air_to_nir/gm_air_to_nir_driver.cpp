@@ -150,6 +150,7 @@ GmAirNirOutput AirToNirLowerer::run() {
         }
 
         meta_.uses_bindless = opts_.bindless;
+        mps_conv2d_hints_.active = (stage == MESA_SHADER_COMPUTE) && is_mps_conv2d_nhwc_name(entry_.func_name);
 
         // Check across the callgraph reachable from entry_fn whether any reachable function
         // writes/atomics to device memory (addrspace(1)), so read-only buffer loads in pure-read
@@ -388,10 +389,433 @@ GmAirNirOutput AirToNirLowerer::run() {
             }
         }
 
+        if (mps_conv2d_hints_.active) {
+            prove_mps_conv2d_nhwc();
+        }
+
         out.status = GM_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
         return out;
+    }
+
+void AirToNirLowerer::prove_mps_conv2d_nhwc() {
+        meta_.mps_conv2d = {};
+        if (!b_.shader || b_.shader->info.stage != MESA_SHADER_COMPUTE || !mps_conv2d_hints_.active) return;
+        if (mps_conv2d_hints_.has_forbidden_op) return;
+        if (!meta_.requires_simdgroup_32 && b_.shader->info.api_subgroup_size != 32u) return;
+        if (meta_.uses_rt || meta_.uses_tier2_heap || meta_.uses_stage_input ||
+            meta_.uses_log || meta_.is_tile_shader || meta_.dynamic_threadgroup_table) {
+            return;
+        }
+        if (exec_list_length(&b_.shader->functions) != 1u) return;
+
+        // 1. Prove exact Metal buffer slot signature (sig_a..d) with zero textures/samplers/argbufs.
+        uint32_t slot_mask = 0u;
+        for (const auto &bind : meta_.bindings) {
+            if (bind.kind == GM_AIR_BIND_STAGE_TABLE || bind.kind == GM_AIR_BIND_BUFFER_THREADGROUP) continue;
+            if (bind.kind != GM_AIR_BIND_BUFFER_DEVICE && bind.kind != GM_AIR_BIND_BUFFER_CONSTANT) return;
+            if (bind.desc_set != 0u || bind.array_length != 1u || bind.metal_index >= 31u) return;
+            const uint32_t bit = 1u << bind.metal_index;
+            if (slot_mask & bit) return;
+            slot_mask |= bit;
+        }
+
+        constexpr uint32_t kSigA = (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+        constexpr uint32_t kSigB = (1u << 2)  | (1u << 3)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
+        constexpr uint32_t kSigC = (1u << 2)  | (1u << 3)  | (1u << 4)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
+        constexpr uint32_t kSigD = (1u << 0)  | (1u << 2)  | (1u << 3)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
+
+        int sig_kind = 0;
+        int8_t out_slot = -1, bias_slot = -1, res_slot = -1;
+        uint8_t has_buf23 = 0u;
+        uint32_t buf23_min_bytes = 0u;
+        if (slot_mask == kSigA) {
+            sig_kind = 1; out_slot = 27; bias_slot = -1; res_slot = -1; has_buf23 = 0u; buf23_min_bytes = 0u;
+        } else if (slot_mask == kSigB) {
+            sig_kind = 2; out_slot = 3;  bias_slot = 2;  res_slot = -1; has_buf23 = 1u; buf23_min_bytes = 284u;
+        } else if (slot_mask == kSigC) {
+            sig_kind = 3; out_slot = 4;  bias_slot = 2;  res_slot = 3;  has_buf23 = 1u; buf23_min_bytes = 364u;
+        } else if (slot_mask == kSigD) {
+            sig_kind = 4; out_slot = 3;  bias_slot = 2;  res_slot = 0;  has_buf23 = 1u; buf23_min_bytes = 284u;
+        } else {
+            return;
+        }
+
+        // 2. Clean post-lowering NIR to pure SSA so buf26/buf23 byte offsets, dead FC branches,
+        //    and workgroup_id.y shifts are fully folded before structural inspection.
+        NIR_PASS(_, b_.shader, nir_lower_continue_constructs);
+        NIR_PASS(_, b_.shader, nir_split_struct_vars, nir_var_function_temp | nir_var_shader_temp);
+        NIR_PASS(_, b_.shader, nir_lower_vars_to_ssa);
+        NIR_PASS(_, b_.shader, nir_opt_copy_prop);
+        NIR_PASS(_, b_.shader, nir_opt_constant_folding);
+        NIR_PASS(_, b_.shader, nir_opt_dead_cf);
+        NIR_PASS(_, b_.shader, nir_opt_dce);
+        NIR_PASS(_, b_.shader, nir_remove_dead_variables,
+                 nir_var_function_temp | nir_var_shader_temp, nullptr);
+
+        enum : uint32_t {
+            kExtRelu  = 1u << 0,
+            kExtClamp = 1u << 1,
+            kExtMin   = 1u << 2,
+            kExtTanh  = 1u << 3,
+            kExtOther = 1u << 4,
+        };
+        enum : uint32_t {
+            kB26_0   = 1u << 0,  kB26_4   = 1u << 1,  kB26_8   = 1u << 2,  kB26_12  = 1u << 3,
+            kB26_16  = 1u << 4,  kB26_24  = 1u << 5,  kB26_32  = 1u << 6,  kB26_40  = 1u << 7,
+            kB26_44  = 1u << 8,  kB26_48  = 1u << 9,  kB26_52  = 1u << 10, kB26_64  = 1u << 11,
+            kB26_96  = 1u << 12, kB26_112 = 1u << 13, kB26_144 = 1u << 14, kB26_160 = 1u << 15,
+            kB26_176 = 1u << 16,
+        };
+        enum : uint32_t {
+            kB23_32  = 1u << 0, kB23_36  = 1u << 1, kB23_40  = 1u << 2, kB23_192 = 1u << 3,
+            kB23_272 = 1u << 4, kB23_276 = 1u << 5, kB23_280 = 1u << 6, kB23_352 = 1u << 7,
+            kB23_356 = 1u << 8, kB23_360 = 1u << 9,
+        };
+
+        auto b26_word_bit = [](uint64_t off) -> uint32_t {
+            switch (off) {
+                case 0u:   return kB26_0;
+                case 4u:   return kB26_4;
+                case 8u:   return kB26_8;
+                case 12u:  return kB26_12;
+                case 16u:  return kB26_16;
+                case 24u: case 28u: return kB26_24;
+                case 32u: case 36u: return kB26_32;
+                case 40u:  return kB26_40;
+                case 44u:  return kB26_44;
+                case 48u:  return kB26_48;
+                case 52u:  return kB26_52;
+                case 64u: case 68u: return kB26_64;
+                case 96u:  case 100u: case 104u: case 108u: return kB26_96;
+                case 112u: case 116u: case 120u: case 124u: return kB26_112;
+                case 144u: case 148u: case 152u: case 156u: return kB26_144;
+                case 160u: case 164u: case 168u: case 172u: return kB26_160;
+                case 176u: case 180u: case 184u: case 188u: return kB26_176;
+                default:   return 0u;
+            }
+        };
+        auto b23_word_bit = [](uint64_t off) -> uint32_t {
+            switch (off) {
+                case 32u:  return kB23_32;
+                case 36u:  return kB23_36;
+                case 40u:  return kB23_40;
+                case 192u: return kB23_192;
+                case 272u: return kB23_272;
+                case 276u: return kB23_276;
+                case 280u: return kB23_280;
+                case 352u: return kB23_352;
+                case 356u: return kB23_356;
+                case 360u: return kB23_360;
+                default:   return 0u;
+            }
+        };
+
+        auto resolve_res_slot = [](nir_def *d, uint32_t &out_slot) -> bool {
+            for (int depth = 0; depth < 8 && d; ++depth) {
+                nir_instr *ins = nir_def_instr(d);
+                if (!ins) return false;
+                if (ins->type == nir_instr_type_alu) {
+                    auto *alu = nir_instr_as_alu(ins);
+                    if (alu->op == nir_op_mov) {
+                        d = alu->src[0].src.ssa;
+                        continue;
+                    }
+                    return false;
+                }
+                if (ins->type == nir_instr_type_intrinsic) {
+                    auto *intr = nir_instr_as_intrinsic(ins);
+                    if (intr->intrinsic == nir_intrinsic_vulkan_resource_index &&
+                        nir_intrinsic_desc_set(intr) == 0u && nir_intrinsic_binding(intr) == 0u) {
+                        uint64_t sv = 0;
+                        if (!eval_const_u64(intr->src[0].ssa, sv) || sv > 31u) return false;
+                        out_slot = static_cast<uint32_t>(sv);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return false;
+        };
+
+        uint32_t b26_mask = 0u, b23_mask = 0u;
+        bool bad_b26 = false, bad_b23 = false, forbidden = false;
+        uint32_t ext_mask = 0u, fconst_flags = 0u, fmul_count = 0u;
+        uint8_t tile_n_shift = 0u;
+        std::unordered_set<const nir_def *> wg_vec_defs;
+        std::unordered_set<const nir_def *> wg_y_defs;
+
+        auto is_wg_y_src = [&](const nir_alu_src &asrc) -> bool {
+            const nir_def *sd = asrc.src.ssa;
+            if (!sd) return false;
+            if (wg_y_defs.count(sd)) return true;
+            if (wg_vec_defs.count(sd) && asrc.swizzle[0] == 1u) return true;
+            return false;
+        };
+        auto classify_fconst_src = [&](const nir_alu_src &asrc, unsigned num_lanes) {
+            nir_def *sd = asrc.src.ssa;
+            if (!sd || sd->bit_size != 32u) return;
+            for (unsigned c = 0u; c < num_lanes; ++c) {
+                uint64_t bits = 0u;
+                if (!eval_const_u64(sd, bits, asrc.swizzle[c])) continue;
+                const uint32_t u = static_cast<uint32_t>(bits);
+                float fv = 0.0f;
+                std::memcpy(&fv, &u, sizeof(fv));
+                if (fv == 0.0f)       fconst_flags |= 1u << 0;
+                else if (fv == 6.0f)  fconst_flags |= 1u << 1;
+                else if (fv == 0.5f)  fconst_flags |= 1u << 2;
+                else if (fv == 10.0f) fconst_flags |= 1u << 3;
+                else                  fconst_flags |= 1u << 4;
+            }
+        };
+
+        nir_foreach_function_impl (impl, b_.shader) {
+            nir_foreach_block (block, impl) {
+                nir_foreach_instr (instr, block) {
+                    if (instr->type == nir_instr_type_tex || instr->type == nir_instr_type_call) {
+                        forbidden = true;
+                        break;
+                    }
+                    if (instr->type == nir_instr_type_intrinsic) {
+                        auto *intr = nir_instr_as_intrinsic(instr);
+                        switch (intr->intrinsic) {
+                            case nir_intrinsic_load_workgroup_id:
+                                wg_vec_defs.insert(&intr->def);
+                                break;
+                            case nir_intrinsic_load_ssbo:
+                            case nir_intrinsic_load_ubo: {
+                                uint32_t slot = UINT32_MAX;
+                                if (!resolve_res_slot(intr->src[0].ssa, slot)) {
+                                    forbidden = true;
+                                    break;
+                                }
+                                if (slot == kGmStageTableSlot) break;
+                                if (slot == 26u || slot == 23u) {
+                                    if (slot == 23u && !has_buf23) { bad_b23 = true; break; }
+                                    uint64_t off = 0u;
+                                    const uint32_t bs = intr->def.bit_size;
+                                    if (!eval_const_u64(intr->src[1].ssa, off) ||
+                                        (off & 3u) != 0u || (bs != 32u && bs != 64u) ||
+                                        intr->def.num_components * (bs / 32u) > 4u) {
+                                        if (slot == 26u) bad_b26 = true; else bad_b23 = true;
+                                        break;
+                                    }
+                                    const uint32_t nwords = intr->def.num_components * (bs / 32u);
+                                    for (uint32_t c = 0u; c < nwords; ++c) {
+                                        const uint64_t woff = off + static_cast<uint64_t>(c) * 4u;
+                                        if (slot == 26u) {
+                                            const uint32_t bit = b26_word_bit(woff);
+                                            if (bit) b26_mask |= bit; else bad_b26 = true;
+                                        } else {
+                                            const uint32_t bit = b23_word_bit(woff);
+                                            if (bit) b23_mask |= bit; else bad_b23 = true;
+                                        }
+                                    }
+                                } else {
+                                    if (intr->def.bit_size != 32u) forbidden = true;
+                                }
+                                break;
+                            }
+                            case nir_intrinsic_store_ssbo: {
+                                uint32_t slot = UINT32_MAX;
+                                if (!resolve_res_slot(intr->src[1].ssa, slot) ||
+                                    slot != static_cast<uint32_t>(out_slot) ||
+                                    intr->src[0].ssa->bit_size != 32u) {
+                                    forbidden = true;
+                                }
+                                break;
+                            }
+                            case nir_intrinsic_ssbo_atomic:
+                            case nir_intrinsic_ssbo_atomic_swap:
+                            case nir_intrinsic_global_atomic:
+                            case nir_intrinsic_global_atomic_swap:
+                            case nir_intrinsic_load_global:
+                            case nir_intrinsic_store_global:
+                            case nir_intrinsic_image_load:
+                            case nir_intrinsic_image_store:
+                            case nir_intrinsic_bindless_image_load:
+                            case nir_intrinsic_bindless_image_store:
+                                forbidden = true;
+                                break;
+                            default:
+                                break;
+                        }
+                        if (forbidden) break;
+                        continue;
+                    }
+                    if (instr->type != nir_instr_type_alu) continue;
+                    auto *alu = nir_instr_as_alu(instr);
+
+                    if (mps_conv2d_hints_.tanh_res_instrs.count(instr)) {
+                        ext_mask |= kExtTanh;
+                    }
+                    if (mps_conv2d_hints_.tanh_alu_instrs.count(instr)) {
+                        continue;
+                    }
+
+                    // Track workgroup_id.y -> tile_n_shift (wg.y << shift or wg.y * pow2).
+                    if (alu->op == nir_op_mov || alu->op == nir_op_u2u32 || alu->op == nir_op_i2i32) {
+                        if (is_wg_y_src(alu->src[0])) wg_y_defs.insert(&alu->def);
+                        else if (wg_vec_defs.count(alu->src[0].src.ssa) && alu->def.num_components >= 2u)
+                            wg_vec_defs.insert(&alu->def);
+                    } else if (alu->op == nir_op_iadd) {
+                        if (wg_vec_defs.count(alu->src[0].src.ssa) || wg_vec_defs.count(alu->src[1].src.ssa)) {
+                            if (alu->def.num_components >= 2u) wg_vec_defs.insert(&alu->def);
+                        }
+                        if (is_wg_y_src(alu->src[0]) || is_wg_y_src(alu->src[1])) {
+                            wg_y_defs.insert(&alu->def);
+                        }
+                    } else if (alu->op == nir_op_ishl && tile_n_shift == 0u) {
+                        uint64_t sh = 0u;
+                        if (is_wg_y_src(alu->src[0]) && eval_const_u64(alu->src[1].src.ssa, sh) &&
+                            sh >= 2u && sh <= 7u) {
+                            tile_n_shift = static_cast<uint8_t>(sh);
+                        }
+                    } else if (alu->op == nir_op_imul && tile_n_shift == 0u) {
+                        for (int side = 0; side < 2; ++side) {
+                            uint64_t mul = 0u;
+                            if (is_wg_y_src(alu->src[side]) &&
+                                eval_const_u64(alu->src[1 - side].src.ssa, mul) &&
+                                mul >= 4u && mul <= 128u && (mul & (mul - 1u)) == 0u) {
+                                tile_n_shift = static_cast<uint8_t>(__builtin_ctzll(mul));
+                                break;
+                            }
+                        }
+                    }
+
+                    // Inspect float ALU ops (strict FP32, fail-closed on unsupported ops/types).
+                    const nir_op_info &oi = nir_op_infos[alu->op];
+                    const bool out_fp = (nir_alu_type_get_base_type(oi.output_type) == nir_type_float);
+                    bool any_in_fp = false;
+                    for (unsigned i = 0u; i < oi.num_inputs; ++i) {
+                        if (nir_alu_type_get_base_type(oi.input_types[i]) == nir_type_float) {
+                            any_in_fp = true;
+                            if (alu->src[i].src.ssa->bit_size != 32u) forbidden = true;
+                        }
+                    }
+                    if (!out_fp && !any_in_fp) continue;
+                    if (out_fp && alu->def.bit_size != 32u) { forbidden = true; break; }
+
+                    const bool is_clamp = mps_conv2d_hints_.clamp_instrs.count(instr) != 0u;
+                    const bool is_relu  = mps_conv2d_hints_.relu_instrs.count(instr) != 0u;
+                    const bool is_min   = mps_conv2d_hints_.min_instrs.count(instr) != 0u;
+
+                    switch (alu->op) {
+                        case nir_op_fadd:
+                        case nir_op_flt:
+                        case nir_op_fge:
+                        case nir_op_feq:
+                        case nir_op_fneu:
+                            break;
+                        case nir_op_fmul:
+                        case nir_op_ffma:
+                        case nir_op_fmad:
+                            ++fmul_count;
+                            break;
+                        case nir_op_fmax:
+                            if (is_clamp) ext_mask |= kExtClamp;
+                            else if (is_relu || !is_min) ext_mask |= kExtRelu;
+                            break;
+                        case nir_op_fmin:
+                            if (is_clamp) ext_mask |= kExtClamp;
+                            else ext_mask |= kExtMin;
+                            break;
+                        default:
+                            forbidden = true;
+                            break;
+                    }
+                    if (forbidden) break;
+                    for (unsigned i = 0u; i < oi.num_inputs; ++i) {
+                        if (nir_alu_type_get_base_type(oi.input_types[i]) == nir_type_float) {
+                            const unsigned nlanes = oi.input_sizes[i] ? oi.input_sizes[i] : alu->def.num_components;
+                            classify_fconst_src(alu->src[i], nlanes);
+                        }
+                    }
+                }
+                if (forbidden) break;
+            }
+            if (forbidden) break;
+        }
+
+        if (forbidden || fmul_count == 0u || bad_b26 || bad_b23) return;
+        if ((ext_mask & kExtOther) != 0u || (fconst_flags & (1u << 4)) != 0u) return;
+
+        // 3. Require core buf26 fields: IC(+0), srcStrideX(+8), wtStrideIC(+16), outW/outH(+32), fastdiv_tiles(+144).
+        constexpr uint32_t kB26Req = kB26_0 | kB26_8 | kB26_16 | kB26_32 | kB26_144;
+        if ((b26_mask & kB26Req) != kB26Req) return;
+
+        const bool reads_kh     = (b26_mask & kB26_44) != 0u;
+        const bool reads_pad    = (b26_mask & kB26_64) != 0u;
+        const bool reads_stride = (b26_mask & kB26_52) != 0u;
+        uint8_t conv_kind = 0u;
+        if (!reads_kh && !reads_pad && !reads_stride) {
+            conv_kind = 1u; /* 1x1 */
+        } else if (reads_kh && reads_pad && !reads_stride &&
+                   (b26_mask & (kB26_24 | kB26_40 | kB26_48)) == (kB26_24 | kB26_40 | kB26_48)) {
+            conv_kind = 2u; /* KxK stride 1 */
+        } else if (reads_kh && reads_pad && reads_stride &&
+                   (b26_mask & (kB26_24 | kB26_40 | kB26_48)) == (kB26_24 | kB26_40 | kB26_48)) {
+            conv_kind = 3u; /* KxK strided */
+        } else {
+            return;
+        }
+
+        // 4. Verify buf23 offsets and classify epilogue 0..6 (fail-closed).
+        uint8_t epilogue = 0u;
+        if (sig_kind == 1) {
+            if ((b26_mask & kB26_12) == 0u || b23_mask != 0u) return;
+            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return;
+            epilogue = 0u;
+        } else if (sig_kind == 2) {
+            constexpr uint32_t kReq23 = kB23_192 | kB23_272 | kB23_276 | kB23_280;
+            if (b23_mask != kReq23) return;
+            if (ext_mask == 0u && (fconst_flags & ~(1u << 0)) == 0u && fmul_count == 1u) {
+                epilogue = 1u;
+            } else if (ext_mask == kExtRelu && (fconst_flags & ~(1u << 0)) == 0u && fmul_count == 1u) {
+                epilogue = 2u;
+            } else if (ext_mask == kExtClamp &&
+                       (fconst_flags & ~((1u << 0) | (1u << 1))) == 0u &&
+                       (fconst_flags & (1u << 1)) != 0u && fmul_count == 1u) {
+                epilogue = 3u;
+            } else if (ext_mask == (kExtMin | kExtTanh) &&
+                       (fconst_flags & ~((1u << 0) | (1u << 2) | (1u << 3))) == 0u &&
+                       (fconst_flags & ((1u << 2) | (1u << 3))) == ((1u << 2) | (1u << 3)) &&
+                       fmul_count <= 4u) {
+                epilogue = 6u;
+            } else {
+                return;
+            }
+        } else if (sig_kind == 3) {
+            constexpr uint32_t kReq23 = kB23_192 | kB23_272 | kB23_276 | kB23_280 |
+                                        kB23_352 | kB23_356 | kB23_360;
+            if (b23_mask != kReq23) return;
+            if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return;
+            epilogue = 4u;
+        } else if (sig_kind == 4) {
+            constexpr uint32_t kReq23 = kB23_32 | kB23_36 | kB23_40 |
+                                        kB23_192 | kB23_272 | kB23_276 | kB23_280;
+            if (b23_mask != kReq23) return;
+            if (ext_mask != kExtRelu || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return;
+            epilogue = 5u;
+        } else {
+            return;
+        }
+
+        meta_.mps_conv2d.eligible         = 1u;
+        meta_.mps_conv2d.conv_kind        = conv_kind;
+        meta_.mps_conv2d.epilogue         = epilogue;
+        meta_.mps_conv2d.has_buf23        = has_buf23;
+        meta_.mps_conv2d.uses_2d_tiles    = (b26_mask & kB26_160) ? 1u : 0u;
+        meta_.mps_conv2d.reads_fastdiv_hw = (b26_mask & kB26_96)  ? 1u : 0u;
+        meta_.mps_conv2d.reads_in_dims    = (b26_mask & kB26_24)  ? 1u : 0u;
+        meta_.mps_conv2d.tile_n_shift     = tile_n_shift;
+        meta_.mps_conv2d.src_slot         = 29;
+        meta_.mps_conv2d.wt_slot          = 28;
+        meta_.mps_conv2d.out_slot         = out_slot;
+        meta_.mps_conv2d.bias_slot        = bias_slot;
+        meta_.mps_conv2d.res_slot         = res_slot;
+        meta_.mps_conv2d.buf23_min_bytes  = buf23_min_bytes;
     }
 
 void AirToNirLowerer::eliminate_redundant_u8_txf_casts() {

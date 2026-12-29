@@ -1227,25 +1227,47 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             return true;
         }
         if ((starts_with(op, "air.fmax.") || starts_with(op, "llvm.maxnum.")) && a0() && a1()) {
-            out.ssa = finish_bf16(nir_fmax(&b_, fa0(), fa1()));
+            nir_def *r = finish_bf16(nir_fmax(&b_, fa0(), fa1()));
+            if (mps_conv2d_hints_.active) {
+                if (op_is_bf16 || !r || r->bit_size != 32u) mps_conv2d_hints_.has_forbidden_op = true;
+                else mps_conv2d_hints_.relu_instrs.insert(nir_def_instr(r));
+            }
+            out.ssa = r;
             return true;
         }
         if ((starts_with(op, "air.fmin.") || starts_with(op, "llvm.minnum.")) && a0() && a1()) {
-            out.ssa = finish_bf16(nir_fmin(&b_, fa0(), fa1()));
+            nir_def *r = finish_bf16(nir_fmin(&b_, fa0(), fa1()));
+            if (mps_conv2d_hints_.active) {
+                if (op_is_bf16 || !r || r->bit_size != 32u) mps_conv2d_hints_.has_forbidden_op = true;
+                else mps_conv2d_hints_.min_instrs.insert(nir_def_instr(r));
+            }
+            out.ssa = r;
             return true;
         }
         if (starts_with(op, "llvm.maximum.") && a0() && a1()) {
             nir_def *x = fa0(), *y = fa1();
             nir_def *x_nan = nir_fneu(&b_, x, x);
             nir_def *y_nan = nir_fneu(&b_, y, y);
-            out.ssa = finish_bf16(nir_bcsel(&b_, x_nan, x, nir_bcsel(&b_, y_nan, y, nir_fmax(&b_, x, y))));
+            nir_def *mx = nir_fmax(&b_, x, y);
+            nir_def *r = finish_bf16(nir_bcsel(&b_, x_nan, x, nir_bcsel(&b_, y_nan, y, mx)));
+            if (mps_conv2d_hints_.active) {
+                if (op_is_bf16 || !r || r->bit_size != 32u) mps_conv2d_hints_.has_forbidden_op = true;
+                else mps_conv2d_hints_.relu_instrs.insert(nir_def_instr(mx));
+            }
+            out.ssa = r;
             return true;
         }
         if (starts_with(op, "llvm.minimum.") && a0() && a1()) {
             nir_def *x = fa0(), *y = fa1();
             nir_def *x_nan = nir_fneu(&b_, x, x);
             nir_def *y_nan = nir_fneu(&b_, y, y);
-            out.ssa = finish_bf16(nir_bcsel(&b_, x_nan, x, nir_bcsel(&b_, y_nan, y, nir_fmin(&b_, x, y))));
+            nir_def *mn = nir_fmin(&b_, x, y);
+            nir_def *r = finish_bf16(nir_bcsel(&b_, x_nan, x, nir_bcsel(&b_, y_nan, y, mn)));
+            if (mps_conv2d_hints_.active) {
+                if (op_is_bf16 || !r || r->bit_size != 32u) mps_conv2d_hints_.has_forbidden_op = true;
+                else mps_conv2d_hints_.min_instrs.insert(nir_def_instr(mn));
+            }
+            out.ssa = r;
             return true;
         }
         if (starts_with(op, "air.fmax3.") && a0() && a1() && a2()) {
@@ -1295,7 +1317,19 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if (starts_with(op, "air.clamp.") && a0() && a1() && a2()) {
             if (contains(op, ".s.")) out.ssa = nir_imin(&b_, nir_imax(&b_, a0(), a1()), a2());
             else if (contains(op, ".u.")) out.ssa = nir_umin(&b_, nir_umax(&b_, a0(), a1()), a2());
-            else out.ssa = finish_bf16(nir_fclamp(&b_, fa0(), fa1(), fa2()));
+            else {
+                nir_def *cl_lo = nir_fmax(&b_, fa0(), fa1());
+                nir_def *cl_hi = nir_fmin(&b_, cl_lo, fa2());
+                if (mps_conv2d_hints_.active) {
+                    if (op_is_bf16 || cl_hi->bit_size != 32u) {
+                        mps_conv2d_hints_.has_forbidden_op = true;
+                    } else {
+                        mps_conv2d_hints_.clamp_instrs.insert(nir_def_instr(cl_lo));
+                        mps_conv2d_hints_.clamp_instrs.insert(nir_def_instr(cl_hi));
+                    }
+                }
+                out.ssa = finish_bf16(cl_hi);
+            }
             return true;
         }
         if (starts_with(op, "air.mix.") && a0() && a1() && a2()) {
@@ -1920,6 +1954,11 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         // Hyperbolic math: air.tanh.* / air.sinh.* / air.cosh.* (covers air.fast_* variants)
         if (starts_with(op, "air.tanh.") && a0()) {
+            nir_block *tanh_blk = nir_cursor_current_block(b_.cursor);
+            nir_instr *tanh_prev =
+                (mps_conv2d_hints_.active && tanh_blk && !exec_list_is_empty(&tanh_blk->instr_list))
+                    ? nir_block_last_instr(tanh_blk)
+                    : nullptr;
             nir_def *xin = fa0();
             const uint32_t orig_bs = xin->bit_size;
             const uint32_t wbs = (orig_bs == 16u) ? 32u : orig_bs;
@@ -1936,6 +1975,20 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
             nir_def *r = nir_fdiv(&b_, nir_fsub(&b_, one, e), nir_fadd(&b_, one, e));
             nir_def *t_big = nir_bcsel(&b_, nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, wbs)), nir_fneg(&b_, r), r);
             nir_def *res = nir_bcsel(&b_, nir_flt(&b_, ax, nir_imm_floatN_t(&b_, 0.125, wbs)), t_small, t_big);
+            if (mps_conv2d_hints_.active) {
+                if (op_is_bf16 || orig_bs != 32u) {
+                    mps_conv2d_hints_.has_forbidden_op = true;
+                } else if (tanh_blk) {
+                    nir_instr *cur = tanh_prev ? nir_instr_next(tanh_prev) : nir_block_first_instr(tanh_blk);
+                    nir_instr *res_ins = nir_def_instr(res);
+                    while (cur) {
+                        mps_conv2d_hints_.tanh_alu_instrs.insert(cur);
+                        if (cur == res_ins) break;
+                        cur = nir_instr_next(cur);
+                    }
+                    mps_conv2d_hints_.tanh_res_instrs.insert(res_ins);
+                }
+            }
             out.ssa = finish_bf16((orig_bs == 16u) ? nir_f2f16(&b_, res) : res);
             return true;
         }

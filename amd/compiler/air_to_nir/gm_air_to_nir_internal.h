@@ -722,6 +722,27 @@ private:
     std::unordered_map<uint32_t, size_t> promoted_argbuf_tp_binding_idx_;
     std::unordered_map<nir_def *, nir_def *> promoted_u8_txf_u32_;
 
+    struct MpsConv2dHints {
+        bool active = false;
+        bool has_forbidden_op = false;
+        std::unordered_set<const nir_instr *> relu_instrs;
+        std::unordered_set<const nir_instr *> min_instrs;
+        std::unordered_set<const nir_instr *> clamp_instrs;
+        std::unordered_set<const nir_instr *> tanh_alu_instrs;
+        std::unordered_set<const nir_instr *> tanh_res_instrs;
+    };
+    MpsConv2dHints mps_conv2d_hints_;
+
+    static bool is_mps_conv2d_nhwc_name(const std::string &fn_name) {
+        if (fn_name == "AMDConvolution::ndArrayConvolution2DAMD_NHWC" ||
+            fn_name == "ndArrayConvolution2DAMD_NHWC") {
+            return true;
+        }
+        return extract_itanium_base_name(fn_name) == "ndArrayConvolution2DAMD_NHWC";
+    }
+
+    void prove_mps_conv2d_nhwc();
+
     void eliminate_redundant_u8_txf_casts();
 
     static bool disable_argbuf_tp_promote() {

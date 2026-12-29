@@ -396,6 +396,26 @@ struct GmAirLoweringOptions {
 
 using GmAirCompileOptions = GmAirLoweringOptions;
 
+// Structural proof for Apple MPSGraph / MPSNDArrayConvolution FP32 NHWC Conv2D
+// (`AMDConvolution::ndArrayConvolution2DAMD_NHWC`), derived directly from AIR/NIR
+// with zero SPIR-V. Defaults to ineligible (fail-closed).
+struct GmAirMpsConv2dProof {
+    uint8_t  eligible = 0u;
+    uint8_t  conv_kind = 0u;         // 0=invalid, 1=1x1, 2=KxK_stride1, 3=KxK_strided
+    uint8_t  epilogue = 0u;          // 0..6 (none, bias, relu, relu6, res, relu+res, tanh-sigmoid)
+    uint8_t  has_buf23 = 0u;         // 1 for stitched variants using [[buffer(23)]]
+    uint8_t  uses_2d_tiles = 0u;     // 1 if buf26[+160] (tilesY) is read
+    uint8_t  reads_fastdiv_hw = 0u;  // 1 if buf26[+96] (outH*outW) is read
+    uint8_t  reads_in_dims = 0u;     // 1 if buf26[+24] (inW,inH) is read
+    uint8_t  tile_n_shift = 0u;      // log2(orig tileN) from wg.y << shift, 0 if unknown
+    int8_t   src_slot = -1;          // 29 when eligible
+    int8_t   wt_slot = -1;           // 28 when eligible
+    int8_t   out_slot = -1;          // 27, 3, or 4
+    int8_t   bias_slot = -1;         // 2 or -1
+    int8_t   res_slot = -1;          // 0, 3, or -1
+    uint32_t buf23_min_bytes = 0u;   // minimum required byte length of buf23
+};
+
 struct GmAirReflectionMeta {
     std::vector<GmAirBinding> bindings;
     std::vector<GmAirIoSlot> inputs;
@@ -449,6 +469,8 @@ struct GmAirReflectionMeta {
     bool rt_uses_vft = false;
     bool rt_uses_indirect_ift = false;
     bool rt_uses_indirect_vft = false;
+    // Zero-SPIR-V structural proof for MPSGraph NHWC FP32 Conv2D WMMA routing
+    GmAirMpsConv2dProof mps_conv2d = {};
 };
 
 struct GmAirNirOutput {

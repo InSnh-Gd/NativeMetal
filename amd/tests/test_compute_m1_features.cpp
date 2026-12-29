@@ -2323,6 +2323,424 @@ test_fp32_sgemm_meta_shader(enum radeon_family family, const char *target_name)
    return 0;
 }
 
+static int
+test_mps_nhwc_conv2d_wmma_meta_shader(enum radeon_family family, const char *target_name)
+{
+   gm_meta_compile_options mopts;
+   mopts.record_asm = true;
+   mopts.record_ir = false;
+
+   /* Fail-closed checks on out-of-range keys. */
+   {
+      gm_mps_nhwc_conv2d_wmma_key bad_path{true, 3u, 0u};
+      if (gm_meta_compile_mps_nhwc_conv2d_wmma(family, bad_path, mopts).ok) {
+         std::fprintf(stderr, "FAIL(%s): conv_path=3 should fail closed\n", target_name);
+         return 1;
+      }
+      gm_mps_nhwc_conv2d_wmma_key bad_epi{true, 0u, 7u};
+      if (gm_meta_compile_mps_nhwc_conv2d_wmma(family, bad_epi, mopts).ok) {
+         std::fprintf(stderr, "FAIL(%s): epilogue=7 should fail closed\n", target_name);
+         return 1;
+      }
+   }
+
+   for (int split = 0; split <= 1; ++split) {
+      const uint32_t expected_lds = split ? 14848u : 9472u;
+      for (uint32_t conv_path = 0u; conv_path <= 2u; ++conv_path) {
+         for (uint32_t epi = 0u; epi <= 6u; ++epi) {
+            gm_mps_nhwc_conv2d_wmma_key key{};
+            key.split_bf16 = (split != 0);
+            key.conv_path = conv_path;
+            key.epilogue = epi;
+            GmAcoComputeResult res = gm_meta_compile_mps_nhwc_conv2d_wmma(family, key, mopts);
+            const size_t wmma_cnt = count_substr(res.disasm, "v_wmma_f32_16x16x16_bf16");
+            const size_t min_wmma = split ? 12u : 4u;
+            const bool need_exp = (epi == 6u);
+            const bool has_exp = (res.disasm.find("v_exp_f32") != std::string::npos);
+            if (!res.ok || res.wave_size != 32u || res.config.lds_size < expected_lds ||
+                res.config.lds_size > 16384u || res.config.scratch_bytes_per_wave != 0u ||
+                res.config.spilled_vgprs != 0u || wmma_cnt < min_wmma ||
+                (need_exp && !has_exp)) {
+               std::fprintf(stderr,
+                            "FAIL(%s): mps_nhwc_conv2d split=%d p=%u e=%u ok=%d wave=%u lds=%u "
+                            "vgpr=%u scratch=%u spV=%u wmma=%zu exp=%d err=%s\n",
+                            target_name, split, conv_path, epi, (int)res.ok, res.wave_size,
+                            res.config.lds_size, res.config.num_vgprs,
+                            res.config.scratch_bytes_per_wave, res.config.spilled_vgprs,
+                            wmma_cnt, (int)has_exp, res.error.c_str());
+               return 1;
+            }
+         }
+      }
+   }
+
+   std::printf("PASS(%s): mps_nhwc_conv2d_wmma (42 variants: split/1-pass x paths 0..2 x epilogues 0..6)\n",
+               target_name);
+   return 0;
+}
+
+struct MpsProverCase {
+   const char *label;
+   const char *fn_name;
+   int sig_kind;       /* 1..4 */
+   uint8_t conv_kind;  /* 1=1x1, 2=kxk_s1, 3=kxk_strided */
+   uint8_t epilogue;   /* 0..6 */
+   bool uses_2d_tiles;
+   uint8_t tile_n_shift;
+   bool require_simd32;
+   bool bad_b26_off;
+   bool bad_b23_off;
+   bool bad_fconst;
+   bool bad_fsub;
+   bool bad_fp16;
+   bool extra_slot;
+   bool expect_ok;
+};
+
+static int
+run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProverCase &tc)
+{
+   using namespace gm::air;
+   AirModule mod;
+   /* Types:
+    * 0=void, 1=i32, 2=f32, 3=v3i32, 4=ptr(as1,f32), 5=ptr(as2,i32), 6=fn_void,
+    * 7=f16, 8=ptr(as1,f16), 9=fn_f32_f32, 10=fn_f32_f32_f32, 11=fn_f32_f32_f32_f32 */
+   auto add_ty = [&](AirType t) -> uint32_t {
+      mod.types.push_back(std::move(t));
+      return static_cast<uint32_t>(mod.types.size() - 1u);
+   };
+   AirType t_void; t_void.kind = TypeKind::Void; add_ty(t_void);
+   AirType t_i32; t_i32.kind = TypeKind::Integer; t_i32.bit_width = 32; add_ty(t_i32);
+   AirType t_f32; t_f32.kind = TypeKind::Float; add_ty(t_f32);
+   AirType t_v3i32; t_v3i32.kind = TypeKind::Vector; t_v3i32.elem_type = 1; t_v3i32.count = 3; add_ty(t_v3i32);
+   AirType t_pf32; t_pf32.kind = TypeKind::Pointer; t_pf32.elem_type = 2; t_pf32.addr_space = 1; add_ty(t_pf32);
+   AirType t_pi32_c; t_pi32_c.kind = TypeKind::Pointer; t_pi32_c.elem_type = 1; t_pi32_c.addr_space = 2; add_ty(t_pi32_c);
+   AirType t_fn; t_fn.kind = TypeKind::Function; t_fn.elem_type = 0; add_ty(t_fn);
+   AirType t_f16; t_f16.kind = TypeKind::Half; add_ty(t_f16);
+   AirType t_pf16; t_pf16.kind = TypeKind::Pointer; t_pf16.elem_type = 7; t_pf16.addr_space = 1; add_ty(t_pf16);
+   AirType t_fn1; t_fn1.kind = TypeKind::Function; t_fn1.elem_type = 2; t_fn1.fields = {2}; add_ty(t_fn1);
+   AirType t_fn2; t_fn2.kind = TypeKind::Function; t_fn2.elem_type = 2; t_fn2.fields = {2, 2}; add_ty(t_fn2);
+   AirType t_fn3; t_fn3.kind = TypeKind::Function; t_fn3.elem_type = 2; t_fn3.fields = {2, 2, 2}; add_ty(t_fn3);
+   mod.precompute_type_layouts();
+
+   auto add_decl = [&](const char *name, uint32_t fnty) -> uint32_t {
+      AirFunction df;
+      df.name = name;
+      df.func_type_id = fnty;
+      df.is_declaration = true;
+      df.value_id = static_cast<uint32_t>(mod.values.size());
+      mod.functions.push_back(df);
+      mod.values.push_back({ValueKind::Function, fnty, static_cast<uint32_t>(mod.functions.size() - 1u)});
+      return df.value_id;
+   };
+   const uint32_t fn_fmax = add_decl("air.fmax.f32", 10);
+   const uint32_t fn_fmin = add_decl("air.fmin.f32", 10);
+   const uint32_t fn_clamp = add_decl("air.clamp.f32", 11);
+   const uint32_t fn_tanh = add_decl("air.tanh.f32", 9);
+
+   AirFunction entry_fn;
+   entry_fn.name = tc.fn_name;
+   entry_fn.func_type_id = 6;
+   entry_fn.is_declaration = false;
+   entry_fn.value_id = static_cast<uint32_t>(mod.values.size());
+   const uint32_t entry_fn_idx = static_cast<uint32_t>(mod.functions.size());
+   mod.functions.push_back(entry_fn);
+   mod.values.push_back({ValueKind::Function, 6, entry_fn_idx});
+
+   AirFunction &fn = mod.functions[entry_fn_idx];
+   fn.local_value_base = static_cast<uint32_t>(mod.values.size());
+
+   AirEntryPointMeta ep;
+   ep.stage = AirStage::Compute;
+   ep.func_val_id = fn.value_id;
+   ep.func_name = tc.fn_name;
+   ep.uses_simdgroup = tc.require_simd32;
+   ep.requires_simdgroup_32 = tc.require_simd32;
+
+   auto add_arg = [&](AirArgKind kind, uint32_t slot, uint32_t tid, uint32_t as, uint32_t acc) -> uint32_t {
+      const uint32_t vid = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
+      const uint32_t aidx = static_cast<uint32_t>(fn.arg_value_ids.size());
+      fn.arg_value_ids.push_back(vid);
+      fn.arg_type_ids.push_back(tid);
+      fn.local_values.push_back({ValueKind::Argument, tid, aidx});
+      fn.inst_locs.push_back({0u, 0u});
+      AirArgMeta am;
+      am.arg_index = aidx;
+      am.kind = kind;
+      am.location_index = slot;
+      am.has_location_index = (kind == AirArgKind::Buffer);
+      am.address_space = as;
+      am.access = acc;
+      ep.inputs.push_back(am);
+      return vid;
+   };
+
+   const uint32_t data_ptr_ty = tc.bad_fp16 ? 8u : 4u;
+   const uint32_t data_val_ty = tc.bad_fp16 ? 7u : 2u;
+   const uint32_t v_wg = add_arg(AirArgKind::ThreadgroupPosInGrid, 0u, 3u, 0u, 0u);
+   const uint32_t v_lane = tc.require_simd32
+                               ? add_arg(AirArgKind::ThreadIndexInSimdgroup, 0u, 1u, 0u, 0u)
+                               : 0u;
+   const uint32_t v_src = add_arg(AirArgKind::Buffer, 29u, data_ptr_ty, 1u, 1u);
+   const uint32_t v_wt  = add_arg(AirArgKind::Buffer, 28u, data_ptr_ty, 1u, 1u);
+   const uint32_t v_b26 = add_arg(AirArgKind::Buffer, 26u, 5u, 2u, 1u);
+   uint32_t v_out = 0u, v_b23 = 0u, v_bias = 0u, v_res = 0u;
+   if (tc.sig_kind == 1) {
+      v_out = add_arg(AirArgKind::Buffer, 27u, data_ptr_ty, 1u, 2u);
+   } else if (tc.sig_kind == 2) {
+      v_bias = add_arg(AirArgKind::Buffer, 2u, 4u, 1u, 1u);
+      v_out  = add_arg(AirArgKind::Buffer, 3u, data_ptr_ty, 1u, 2u);
+      v_b23  = add_arg(AirArgKind::Buffer, 23u, 5u, 2u, 1u);
+   } else if (tc.sig_kind == 3) {
+      v_bias = add_arg(AirArgKind::Buffer, 2u, 4u, 1u, 1u);
+      v_res  = add_arg(AirArgKind::Buffer, 3u, 4u, 1u, 1u);
+      v_out  = add_arg(AirArgKind::Buffer, 4u, data_ptr_ty, 1u, 2u);
+      v_b23  = add_arg(AirArgKind::Buffer, 23u, 5u, 2u, 1u);
+   } else {
+      v_res  = add_arg(AirArgKind::Buffer, 0u, 4u, 1u, 1u);
+      v_bias = add_arg(AirArgKind::Buffer, 2u, 4u, 1u, 1u);
+      v_out  = add_arg(AirArgKind::Buffer, 3u, data_ptr_ty, 1u, 2u);
+      v_b23  = add_arg(AirArgKind::Buffer, 23u, 5u, 2u, 1u);
+   }
+   if (tc.extra_slot) {
+      (void)add_arg(AirArgKind::Buffer, 15u, 4u, 1u, 1u);
+   }
+
+   auto add_ci32 = [&](uint32_t val) -> uint32_t {
+      const uint32_t vid = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
+      AirConstant c;
+      c.kind = ValueKind::ConstInt;
+      c.type_id = 1;
+      c.int_val = val;
+      fn.local_constants.push_back(c);
+      fn.local_values.push_back({ValueKind::ConstInt, 1, static_cast<uint32_t>(fn.local_constants.size() - 1u)});
+      fn.inst_locs.push_back({0u, 0u});
+      return vid;
+   };
+   auto add_cf32 = [&](float fv) -> uint32_t {
+      uint32_t bits = 0u;
+      std::memcpy(&bits, &fv, sizeof(bits));
+      const uint32_t vid = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
+      AirConstant c;
+      c.kind = ValueKind::ConstFloat;
+      c.type_id = 2;
+      c.int_val = bits;
+      fn.local_constants.push_back(c);
+      fn.local_values.push_back({ValueKind::ConstFloat, 2, static_cast<uint32_t>(fn.local_constants.size() - 1u)});
+      fn.inst_locs.push_back({0u, 0u});
+      return vid;
+   };
+
+   fn.blocks.resize(1);
+   fn.blocks[0].index = 0;
+   auto emit = [&](AirInst ins) -> uint32_t {
+      if (ins.type_id != 0u) {
+         ins.value_id = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
+         fn.local_values.push_back({ValueKind::Instruction, ins.type_id, 0u});
+         fn.inst_locs.push_back({0u, static_cast<uint32_t>(fn.blocks[0].insts.size())});
+      }
+      const uint32_t vid = ins.value_id;
+      fn.blocks[0].insts.push_back(std::move(ins));
+      return vid;
+   };
+   auto emit_iadd = [&](uint32_t a, uint32_t b) -> uint32_t {
+      AirInst ins; ins.kind = InstKind::BinOp; ins.type_id = 1; ins.opcode = 0; ins.operands = {a, b};
+      return emit(std::move(ins));
+   };
+   auto load_u32_off = [&](uint32_t ptr, uint32_t byte_off) -> uint32_t {
+      AirInst g; g.kind = InstKind::Gep; g.type_id = 5; g.aux_type_id = 1;
+      g.operands = {ptr, add_ci32(byte_off / 4u)};
+      const uint32_t p = emit(std::move(g));
+      AirInst l; l.kind = InstKind::Load; l.type_id = 1; l.alignment = 4; l.operands = {p};
+      return emit(std::move(l));
+   };
+
+   /* Load required buf26 words and accumulate into live index so DCE keeps every load. */
+   uint32_t acc_idx = load_u32_off(v_b26, 0u);
+   if (v_lane != 0u) acc_idx = emit_iadd(acc_idx, v_lane);
+   auto use_b26 = [&](uint32_t byte_off) { acc_idx = emit_iadd(acc_idx, load_u32_off(v_b26, byte_off)); };
+   use_b26(8u);
+   use_b26(16u);
+   use_b26(32u);
+   use_b26(144u);
+   if (tc.sig_kind == 1) use_b26(12u);
+   if (tc.uses_2d_tiles) use_b26(160u);
+   if (tc.conv_kind >= 2u) {
+      use_b26(24u);
+      use_b26(40u);
+      use_b26(44u);
+      use_b26(48u);
+      use_b26(64u);
+      if (tc.conv_kind == 3u) use_b26(52u);
+   }
+   if (tc.bad_b26_off) use_b26(56u); /* unknown/asymmetric stride_y -> must fail closed */
+
+   if (v_b23 != 0u) {
+      auto use_b23 = [&](uint32_t byte_off) { acc_idx = emit_iadd(acc_idx, load_u32_off(v_b23, byte_off)); };
+      use_b23(192u);
+      use_b23(272u);
+      use_b23(276u);
+      use_b23(280u);
+      if (tc.sig_kind == 3) {
+         use_b23(352u);
+         use_b23(356u);
+         use_b23(360u);
+      } else if (tc.sig_kind == 4) {
+         use_b23(32u);
+         use_b23(36u);
+         use_b23(40u);
+      }
+      if (tc.bad_b23_off) use_b23(100u);
+   }
+
+   /* Extract wg.y and shift by tile_n_shift into live index. */
+   if (tc.tile_n_shift != 0u) {
+      AirInst ee; ee.kind = InstKind::ExtractElement; ee.type_id = 1;
+      ee.operands = {v_wg, add_ci32(1u)};
+      const uint32_t wg_y = emit(std::move(ee));
+      AirInst shl; shl.kind = InstKind::BinOp; shl.type_id = 1; shl.opcode = 7; /* SHL */
+      shl.operands = {wg_y, add_ci32(tc.tile_n_shift)};
+      acc_idx = emit_iadd(acc_idx, emit(std::move(shl)));
+   }
+
+   auto load_data = [&](uint32_t ptr, uint32_t idx, uint32_t pty, uint32_t vty) -> uint32_t {
+      AirInst g; g.kind = InstKind::Gep; g.type_id = pty; g.aux_type_id = vty;
+      g.operands = {ptr, idx};
+      const uint32_t p = emit(std::move(g));
+      AirInst l; l.kind = InstKind::Load; l.type_id = vty; l.alignment = 4; l.operands = {p};
+      return emit(std::move(l));
+   };
+   const uint32_t sv = load_data(v_src, acc_idx, data_ptr_ty, data_val_ty);
+   const uint32_t wv = load_data(v_wt, acc_idx, data_ptr_ty, data_val_ty);
+   AirInst fmul; fmul.kind = InstKind::BinOp; fmul.type_id = data_val_ty; fmul.opcode = 2; /* FMul */
+   fmul.operands = {sv, wv};
+   uint32_t val = emit(std::move(fmul));
+
+   if (tc.bad_fsub) {
+      AirInst fsub; fsub.kind = InstKind::BinOp; fsub.type_id = data_val_ty; fsub.opcode = 1; /* FSub */
+      fsub.operands = {val, sv};
+      val = emit(std::move(fsub));
+   }
+   if (tc.bad_fconst) {
+      AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = 2; fa.opcode = 0; /* FAdd */
+      fa.operands = {val, add_cf32(2.5f)};
+      val = emit(std::move(fa));
+   }
+
+   if (v_bias != 0u && !tc.bad_fp16) {
+      const uint32_t bv = load_data(v_bias, acc_idx, 4u, 2u);
+      AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = 2; fa.opcode = 0;
+      fa.operands = {bv, val};
+      val = emit(std::move(fa));
+   }
+   if (!tc.bad_fp16) {
+      if (tc.epilogue == 2u || tc.epilogue == 5u) {
+         AirInst c; c.kind = InstKind::Call; c.type_id = 2; c.aux_type_id = 10;
+         c.callee_val_id = fn_fmax; c.operands = {val, add_cf32(0.0f)};
+         val = emit(std::move(c));
+      } else if (tc.epilogue == 3u) {
+         AirInst c; c.kind = InstKind::Call; c.type_id = 2; c.aux_type_id = 11;
+         c.callee_val_id = fn_clamp; c.operands = {val, add_cf32(0.0f), add_cf32(6.0f)};
+         val = emit(std::move(c));
+      } else if (tc.epilogue == 6u) {
+         AirInst m1; m1.kind = InstKind::BinOp; m1.type_id = 2; m1.opcode = 2;
+         m1.operands = {val, add_cf32(0.5f)};
+         const uint32_t half_v = emit(std::move(m1));
+         AirInst mn; mn.kind = InstKind::Call; mn.type_id = 2; mn.aux_type_id = 10;
+         mn.callee_val_id = fn_fmin; mn.operands = {half_v, add_cf32(10.0f)};
+         const uint32_t clamped = emit(std::move(mn));
+         AirInst th; th.kind = InstKind::Call; th.type_id = 2; th.aux_type_id = 9;
+         th.callee_val_id = fn_tanh; th.operands = {clamped};
+         const uint32_t tval = emit(std::move(th));
+         AirInst m2; m2.kind = InstKind::BinOp; m2.type_id = 2; m2.opcode = 2;
+         m2.operands = {tval, add_cf32(0.5f)};
+         const uint32_t scaled = emit(std::move(m2));
+         AirInst a2; a2.kind = InstKind::BinOp; a2.type_id = 2; a2.opcode = 0;
+         a2.operands = {scaled, add_cf32(0.5f)};
+         val = emit(std::move(a2));
+      }
+      if (v_res != 0u) {
+         const uint32_t rv = load_data(v_res, acc_idx, 4u, 2u);
+         AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = 2; fa.opcode = 0;
+         fa.operands = {val, rv};
+         val = emit(std::move(fa));
+      }
+   }
+
+   AirInst og; og.kind = InstKind::Gep; og.type_id = data_ptr_ty; og.aux_type_id = data_val_ty;
+   og.operands = {v_out, acc_idx};
+   const uint32_t op_ptr = emit(std::move(og));
+   AirInst st; st.kind = InstKind::Store; st.type_id = 0; st.alignment = 4; st.operands = {op_ptr, val};
+   emit(std::move(st));
+   AirInst ret; ret.kind = InstKind::Ret; ret.type_id = 0;
+   emit(std::move(ret));
+
+   GmAirCompilerOptions copts;
+   copts.nir_options = &nir_opts;
+   GmAirLoweringOptions lopts;
+   GmAirNirOutput out = lower_air_to_nir(copts, mod, ep, lopts);
+   if (out.status != GM_AIR_OK || !out.nir) {
+      std::fprintf(stderr, "FAIL(prover %s): lower_air_to_nir failed: %s\n",
+                   tc.label, out.error_detail.c_str());
+      if (out.nir) ralloc_free(out.nir);
+      return 1;
+   }
+   const GmAirMpsConv2dProof p = out.meta.mps_conv2d;
+   ralloc_free(out.nir);
+
+   if (tc.expect_ok) {
+      if (!p.eligible || p.conv_kind != tc.conv_kind || p.epilogue != tc.epilogue ||
+          p.uses_2d_tiles != (tc.uses_2d_tiles ? 1u : 0u) ||
+          p.tile_n_shift != tc.tile_n_shift || p.src_slot != 29 || p.wt_slot != 28) {
+         std::fprintf(stderr,
+                      "FAIL(prover %s): expected eligible=%d ck=%u epi=%u 2d=%d sh=%u, "
+                      "got eligible=%u ck=%u epi=%u 2d=%u sh=%u\n",
+                      tc.label, 1, tc.conv_kind, tc.epilogue, (int)tc.uses_2d_tiles, tc.tile_n_shift,
+                      p.eligible, p.conv_kind, p.epilogue, p.uses_2d_tiles, p.tile_n_shift);
+         return 1;
+      }
+   } else {
+      if (p.eligible) {
+         std::fprintf(stderr, "FAIL(prover %s): expected ineligible, got ck=%u epi=%u\n",
+                      tc.label, p.conv_kind, p.epilogue);
+         return 1;
+      }
+   }
+   return 0;
+}
+
+static int
+test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, const char *target_name)
+{
+   static constexpr const char *kRaw = "AMDConvolution::ndArrayConvolution2DAMD_NHWC";
+   static constexpr const char *kMangled = "_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCEv";
+   const MpsProverCase cases[] = {
+       {"sig_a_1x1_none_raw",     kRaw,     1, 1, 0, false, 5, true,  false, false, false, false, false, false, true},
+       {"sig_a_kxk_none_mangled", kMangled, 1, 2, 0, true,  4, true,  false, false, false, false, false, false, true},
+       {"sig_b_1x1_bias",         kRaw,     2, 1, 1, false, 5, true,  false, false, false, false, false, false, true},
+       {"sig_b_kxk_relu",         kMangled, 2, 2, 2, true,  6, true,  false, false, false, false, false, false, true},
+       {"sig_b_kxk_relu6",        kRaw,     2, 3, 3, false, 5, true,  false, false, false, false, false, false, true},
+       {"sig_b_kxk_tanh_sig",     kMangled, 2, 2, 6, false, 5, true,  false, false, false, false, false, false, true},
+       {"sig_c_kxk_bias_res",     kRaw,     3, 2, 4, true,  4, true,  false, false, false, false, false, false, true},
+       {"sig_d_strided_relu_res", kMangled, 4, 3, 5, false, 5, true,  false, false, false, false, false, false, true},
+       /* Negative fail-closed cases */
+       {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false},
+       {"neg_no_simd32",          kRaw,     1, 1, 0, false, 5, false, false, false, false, false, false, false, false},
+       {"neg_bad_b26_off",        kRaw,     1, 2, 0, false, 5, true,  true,  false, false, false, false, false, false},
+       {"neg_bad_b23_off",        kRaw,     2, 1, 1, false, 5, true,  false, true,  false, false, false, false, false},
+       {"neg_bad_fconst",         kRaw,     2, 1, 1, false, 5, true,  false, false, true,  false, false, false, false},
+       {"neg_bad_fsub",           kRaw,     1, 1, 0, false, 5, true,  false, false, false, true,  false, false, false},
+       {"neg_bad_fp16",           kRaw,     1, 1, 0, false, 5, true,  false, false, false, false, true,  false, false},
+       {"neg_extra_slot",         kRaw,     1, 1, 0, false, 5, true,  false, false, false, false, false, true,  false},
+   };
+   for (const auto &tc : cases) {
+      if (run_mps_prover_case(nir_opts, tc) != 0)
+         return 1;
+   }
+   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (8 positive + 8 negative cases)\n", target_name);
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2386,6 +2804,10 @@ main(int argc, char **argv)
       if (test_large_constant_lut_zero_scratch(rad_info, nir_opts, t.name) != 0)
          return 1;
       if (test_fp32_sgemm_meta_shader(t.family, t.name) != 0)
+         return 1;
+      if (test_mps_nhwc_conv2d_wmma_meta_shader(t.family, t.name) != 0)
+         return 1;
+      if (test_mps_conv2d_zero_spirv_prover(nir_opts, t.name) != 0)
          return 1;
    }
 
