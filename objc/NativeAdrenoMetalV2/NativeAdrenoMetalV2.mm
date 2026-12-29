@@ -158,6 +158,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalXR10.h"
 #include "NativeMetalPlanar.h"
 #include "NativeMetalCameraCompression.h"
+#include "NativeMetalCameraFormats.h"
 #include "planar/NativeMetalPlanarAir.h"
 #include "NativeMetalPsoCache.hpp"
 #include "native_metal/command_batch.h"
@@ -1668,7 +1669,13 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
 }
 
+static bool nm_v2_bootarg_set(const char *token);
 __attribute__((constructor)) static void nm_v2_camera_compression_init(void) {
+    if (nm_v2_bootarg_set("cam-format-alias=1")) {
+        const int names = nm_v2_camera_formats::registerNames();
+        if (names != 0) os_log(OS_LOG_DEFAULT, "nmv2-camera: compressed format names registered as linear: %d", names);
+        return;
+    }
     const int rc = nm_v2_camera_compression::disable();
     if (rc != 0) os_log(OS_LOG_DEFAULT, "nmv2-camera: Apple buffer compression off rc=%d", rc);
 }
@@ -15246,7 +15253,7 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
     while (base->_parentTexture) base = base->_parentTexture;
     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
-    const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
+    const OSType fourcc = nm_v2_camera_formats::plainFormat(IOSurfaceGetPixelFormat(base->_iosurface));
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
     // Active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar 3000x90 and
     // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
@@ -44563,7 +44570,7 @@ static BOOL nm_v2_encode_packed_unpack(id<MTLCommandBuffer> cb, NMV2Texture *tex
             NMV2YcbcrCscParams rows{};
             // A surface without a matrix is BT.601 for the decoding formats at every size.
             const BOOL sized = expand.decode == nm_v2_planar::Unorm;
-            (void)nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, IOSurfaceGetPixelFormat(tex->_iosurface),
+            (void)nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, nm_v2_camera_formats::plainFormat(IOSurfaceGetPixelFormat(tex->_iosurface)),
                                                        sized ? w : 0u, sized ? h : 0u, &rows);
             memcpy(expand.matrix, rows.rowR, sizeof(expand.matrix));
         }
@@ -44719,7 +44726,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
     if (!devObj || !st) return;
 
     NMV2YcbcrCscParams params{};
-    const OSType fourcc = IOSurfaceGetPixelFormat(tex->_iosurface);
+    const OSType fourcc = nm_v2_camera_formats::plainFormat(IOSurfaceGetPixelFormat(tex->_iosurface));
     const uint32_t matKey = nm_v2_ycbcr_csc_params_for_iosurface(
         tex->_iosurface, fourcc, entry->_width, entry->_height, &params);
 
@@ -46116,7 +46123,7 @@ static id<MTLTexture> nm_v2_new_packed_planar_texture(id<MTLDevice> device, MTLT
     const uint32_t w = (uint32_t)desc.width, h = (uint32_t)desc.height;
     const nm_v2_planar::Transfer transfer = nm_v2_planar::transfer(format, w, h);
     const char *reason = nullptr;
-    if (!nm_v2_planar::kernelSurfaceMatches(format, IOSurfaceGetPixelFormat(iosurface)) || plane != 0 ||
+    if (!nm_v2_planar::kernelSurfaceMatches(format, nm_v2_camera_formats::plainFormat(IOSurfaceGetPixelFormat(iosurface))) || plane != 0 ||
         IOSurfaceGetPlaneCount(iosurface) != 2) {
         reason = "packed_surface_unsupported";
     } else if (desc.textureType != MTLTextureType2D || desc.mipmapLevelCount > 1 || desc.arrayLength > 1 || desc.depth > 1 ||
@@ -46131,7 +46138,7 @@ static id<MTLTexture> nm_v2_new_packed_planar_texture(id<MTLDevice> device, MTLT
 #endif
     if (reason) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", reason, desc, 0,
-                          (int32_t)IOSurfaceGetPixelFormat(iosurface));
+                          (int32_t)nm_v2_camera_formats::plainFormat(IOSurfaceGetPixelFormat(iosurface)));
         return nil;
     }
 
@@ -47343,7 +47350,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return nil;
     }
 
-    const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
+    const OSType surfFourCC = nm_v2_camera_formats::plainFormat(IOSurfaceGetPixelFormat(iosurface));
     uint16_t ycbcrFmt = NM_FMT_NONE;
     if (planeCount == 2 && plane == 0) {
         if (surfFourCC == 0x34323076u /* '420v' */) ycbcrFmt = NM_FMT_YCBCR_420V;
