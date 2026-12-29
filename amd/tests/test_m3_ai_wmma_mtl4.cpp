@@ -16,6 +16,7 @@
 #include "gm_bitcode_reader.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_nir_meta_compute.h"
+#include "nir_group_eval.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -186,33 +187,42 @@ test_air_kernels_for_family(enum radeon_family family,
          return cnt;
       };
       /* Loop-accumulated 4-accumulator WMMA GEMM must emit >= 4 v_wmma_f32_16x16x16_f16,
-       * ZERO cross-wave s_barrier, and vectorized global_load_b32 with hoisted staging zero-init. */
+       * ZERO LDS staging, ZERO cross-wave s_barrier, direct 128-bit A loads, and vectorized B loads. */
       const auto *sge = find_entry(entries, "gemm_fp16_sg_loop_kernel");
       CHECK(sge != nullptr, "gemm_fp16_sg_loop_kernel");
       auto sgr = compile_air_kernel(family, mod, *sge, true);
       CHECK(sgr.ok && sgr.wave_size == 32, "gemm_fp16_sg_loop_kernel wave32 ok");
+      CHECK(sgr.config.lds_size == 0u, "gemm_fp16_sg_loop_kernel must use zero LDS staging");
       CHECK(count_substr(sgr.disasm, "v_wmma_f32_16x16x16_f16") >= 4u,
             "gemm_fp16_sg_loop_kernel must emit >= 4 v_wmma_f32_16x16x16_f16");
       CHECK(sgr.disasm.find("s_barrier") == std::string::npos,
             "gemm_fp16_sg_loop_kernel must emit ZERO workgroup s_barrier");
+      CHECK(sgr.disasm.find("ds_write") == std::string::npos &&
+                sgr.disasm.find("ds_store") == std::string::npos &&
+                sgr.disasm.find("ds_read") == std::string::npos &&
+                sgr.disasm.find("ds_load") == std::string::npos,
+            "gemm_fp16_sg_loop_kernel must emit ZERO LDS staging ops");
+      CHECK(sgr.disasm.find("global_load_b128") != std::string::npos ||
+                sgr.disasm.find("global_load_dwordx4") != std::string::npos,
+            "gemm_fp16_sg_loop_kernel must emit direct 128-bit global_load for row-major fp16 A tiles");
       CHECK(sgr.disasm.find("global_load_b32") != std::string::npos ||
                 sgr.disasm.find("global_load_dword") != std::string::npos,
-            "gemm_fp16_sg_loop_kernel must use vectorized 32-bit global_load for row-major fp16 tiles");
+            "gemm_fp16_sg_loop_kernel must use vectorized 32-bit global_load for row-major fp16 B tiles");
       CHECK(sgr.disasm.find("global_load_u16") == std::string::npos &&
                 sgr.disasm.find("global_load_ushort") == std::string::npos,
             "gemm_fp16_sg_loop_kernel must NOT fall back to scalar 16-bit global_load");
       ++g_pass;
 
-      /* simdgroup_store followed by simdgroup_load must re-zero staging padding quadrants. */
+      /* simdgroup_store followed by simdgroup_load uses pure zero-LDS VGPR path. */
       const auto *stl = find_entry(entries, "simd_matrix_8x8_store_then_load_kernel");
       CHECK(stl != nullptr, "simd_matrix_8x8_store_then_load_kernel");
       auto stlr = compile_air_kernel(family, mod, *stl, true);
-      const size_t stl_w128 = count_substr(stlr.disasm, "ds_store_b128") +
-                              count_substr(stlr.disasm, "ds_write_b128");
-      CHECK(stlr.ok && stlr.wave_size == 32 &&
+      const size_t stl_ds = count_substr(stlr.disasm, "ds_store_") + count_substr(stlr.disasm, "ds_write_") +
+                            count_substr(stlr.disasm, "ds_read_") + count_substr(stlr.disasm, "ds_load_");
+      CHECK(stlr.ok && stlr.wave_size == 32 && stlr.config.lds_size == 0u &&
                 count_substr(stlr.disasm, "v_wmma_f32_16x16x16_f16") >= 2u &&
-                stl_w128 >= 4u,
-            "simd_matrix_8x8_store_then_load_kernel must re-zero staging slot after store");
+                stl_ds == 0u,
+            "simd_matrix_8x8_store_then_load_kernel must compile to zero-LDS Wave32 WMMA");
       ++g_pass;
 
       /* Real Apple AIR 3-<2 x i64> (bounds, strides, origin) ABI regression check:
@@ -220,16 +230,16 @@ test_air_kernels_for_family(enum radeon_family family,
       const auto *aae = find_entry(entries, "simd_matrix_8x8_apple_abi_kernel");
       CHECK(aae != nullptr, "simd_matrix_8x8_apple_abi_kernel");
       auto aar = compile_air_kernel(family, mod, *aae, true);
-      CHECK(aar.ok && aar.wave_size == 32 &&
+      CHECK(aar.ok && aar.wave_size == 32 && aar.config.lds_size == 0u &&
                 aar.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
-            "simd_matrix_8x8_apple_abi_kernel must compile to Wave32 WMMA");
+            "simd_matrix_8x8_apple_abi_kernel must compile to zero-LDS Wave32 WMMA");
       CHECK(aar.disasm.find("offset:1152") == std::string::npos &&
                 aar.disasm.find("offset:2304") == std::string::npos &&
                 aar.disasm.find("0x480") == std::string::npos &&
                 aar.disasm.find("0x900") == std::string::npos,
             "Apple AIR 3-vec2 bounds=<64,8> must NOT be added as origin offset");
-      std::printf("  [PASS] [%s] simd_matrix_8x8_apple_abi_kernel (wave=%u vgpr=%u code_dw=%zu)\n",
-                  fam_name, aar.wave_size, aar.config.num_vgprs, aar.code.size());
+      std::printf("  [PASS] [%s] simd_matrix_8x8_apple_abi_kernel (wave=%u vgpr=%u lds=%u code_dw=%zu)\n",
+                  fam_name, aar.wave_size, aar.config.num_vgprs, aar.config.lds_size, aar.code.size());
       ++g_pass;
 
       /* Negative fail-closed cmat PHI test: non-zero non-cmat value into cmat PHI must fail. */
@@ -242,36 +252,33 @@ test_air_kernels_for_family(enum radeon_family family,
 
       /* Regression: cmat + promoted pure static threadgroup array in same shader
        * must lower explicit shared types before nir_lower_explicit_io without crashing
-       * or double-counting LDS when shared-to-subgroup is skipped. */
+       * or double-counting LDS when shared-to-subgroup is skipped (zero cmat staging LDS). */
       const auto *ctge = find_entry(entries, "cmat_with_promoted_tg_kernel");
       CHECK(ctge != nullptr, "cmat_with_promoted_tg_kernel");
       auto ctgr = compile_air_kernel(family, mod, *ctge, true);
-      CHECK(ctgr.ok && ctgr.wave_size == 32 && ctgr.config.lds_size == 1152 &&
+      CHECK(ctgr.ok && ctgr.wave_size == 32 && ctgr.config.lds_size <= 128u &&
                 ctgr.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
-            "cmat_with_promoted_tg_kernel must compile cleanly to Wave32 WMMA with 1152B LDS");
+            "cmat_with_promoted_tg_kernel must compile cleanly to Wave32 WMMA with <=128B LDS");
       setenv("GARNET_NO_SHARED_TO_SUBGROUP", "1", 1);
       auto ctgr_nos2s = compile_air_kernel(family, mod, *ctge, true);
       unsetenv("GARNET_NO_SHARED_TO_SUBGROUP");
-      CHECK(ctgr_nos2s.ok && ctgr_nos2s.config.lds_size == 1152,
-            "cmat_with_promoted_tg_kernel must not double-count LDS with NO_SHARED_TO_SUBGROUP");
+      CHECK(ctgr_nos2s.ok && ctgr_nos2s.config.lds_size == 128u,
+            "cmat_with_promoted_tg_kernel must use exact 128B user TG LDS with NO_SHARED_TO_SUBGROUP");
       std::printf("  [PASS] [%s] cmat_with_promoted_tg_kernel (wave=%u vgpr=%u lds=%u code_dw=%zu)\n",
                   fam_name, ctgr.wave_size, ctgr.config.num_vgprs, ctgr.config.lds_size, ctgr.code.size());
       ++g_pass;
 
-      /* P0 #3 regression: mixed f32 + f16 simdgroup_load must zero-fill around f32 load
-       * (entry + before f32 load + after f32 load + after store => >= 6 ds_write_b128). */
+      /* Mixed f32 + f16 simdgroup_load uses pure zero-LDS VGPR path with no staging clear. */
       const auto *mxe = find_entry(entries, "simd_matrix_8x8_mixed_f32_f16_kernel");
       CHECK(mxe != nullptr, "simd_matrix_8x8_mixed_f32_f16_kernel");
       auto mxr = compile_air_kernel(family, mod, *mxe, true);
-      CHECK(mxr.ok && mxr.wave_size == 32 &&
+      const size_t mx_ds = count_substr(mxr.disasm, "ds_store_") + count_substr(mxr.disasm, "ds_write_") +
+                           count_substr(mxr.disasm, "ds_read_") + count_substr(mxr.disasm, "ds_load_");
+      CHECK(mxr.ok && mxr.wave_size == 32 && mxr.config.lds_size == 0u && mx_ds == 0u &&
                 mxr.disasm.find("v_wmma_f32_16x16x16_f16") != std::string::npos,
-            "simd_matrix_8x8_mixed_f32_f16_kernel must compile cleanly to Wave32 WMMA");
-      const size_t mx_z128 =
-          count_substr(mxr.disasm, "ds_store_b128") + count_substr(mxr.disasm, "ds_write_b128");
-      CHECK(mx_z128 >= 6u,
-            "mixed f32+f16 simdgroup_load must emit staging zero-fill around f32 load");
-      std::printf("  [PASS] [%s] simd_matrix_8x8_mixed_f32_f16_kernel (wave=%u ds_w128=%zu code_dw=%zu)\n",
-                  fam_name, mxr.wave_size, mx_z128, mxr.code.size());
+            "simd_matrix_8x8_mixed_f32_f16_kernel must compile to zero-LDS Wave32 WMMA");
+      std::printf("  [PASS] [%s] simd_matrix_8x8_mixed_f32_f16_kernel (wave=%u lds=%u ds=%zu code_dw=%zu)\n",
+                  fam_name, mxr.wave_size, mxr.config.lds_size, mx_ds, mxr.code.size());
       ++g_pass;
 
       /* P1 #5 regression: unaligned gep i8 and type-punned <2 x half> load on [64 x float]
@@ -1177,6 +1184,936 @@ void test_mpp(const char *path, bool fixture)
    CHECK(false, "missing wrapper stores");
 }
 
+enum class SimdElem { F16, BF16, F32, I8, U8, I32 };
+
+unsigned simd_elem_bits(SimdElem e) {
+   switch (e) {
+      case SimdElem::I8:
+      case SimdElem::U8: return 8u;
+      case SimdElem::F16:
+      case SimdElem::BF16: return 16u;
+      case SimdElem::F32:
+      case SimdElem::I32: return 32u;
+   }
+   return 32u;
+}
+
+uint32_t simd_encode(SimdElem e, double v) {
+   if (e == SimdElem::F16) return _mesa_float_to_half(static_cast<float>(v));
+   if (e == SimdElem::F32 || e == SimdElem::BF16) {
+      const float f = static_cast<float>(v);
+      uint32_t w = 0;
+      std::memcpy(&w, &f, 4);
+      if (e == SimdElem::F32) return w;
+      const uint32_t up = (w & 0xffffu) > 0x8000u || ((w & 0xffffu) == 0x8000u && (w & 0x10000u));
+      return (w >> 16) + up;
+   }
+   if (e == SimdElem::U8) return static_cast<uint8_t>(static_cast<int32_t>(v));
+   if (e == SimdElem::I8) return static_cast<uint8_t>(static_cast<int8_t>(v));
+   return static_cast<uint32_t>(static_cast<int32_t>(v));
+}
+
+double simd_decode(SimdElem e, uint32_t w) {
+   switch (e) {
+      case SimdElem::F16: return _mesa_half_to_float(static_cast<uint16_t>(w));
+      case SimdElem::BF16: {
+         const uint32_t bits = w << 16;
+         float f = 0.0f;
+         std::memcpy(&f, &bits, 4);
+         return f;
+      }
+      case SimdElem::F32: {
+         float f = 0.0f;
+         std::memcpy(&f, &w, 4);
+         return f;
+      }
+      case SimdElem::I8: return static_cast<int8_t>(w);
+      case SimdElem::U8: return static_cast<uint8_t>(w);
+      case SimdElem::I32: return static_cast<int32_t>(w);
+   }
+   return 0.0;
+}
+
+const char *simd_elem_suffix(SimdElem e) {
+   switch (e) {
+      case SimdElem::F16: return "f16";
+      case SimdElem::BF16: return "bf16";
+      case SimdElem::F32: return "f32";
+      case SimdElem::I8: return "s8";
+      case SimdElem::U8: return "u8";
+      case SimdElem::I32: return "s32";
+   }
+   return "f32";
+}
+
+const char *simd_elem_v64_suffix(SimdElem e) {
+   switch (e) {
+      case SimdElem::F16: return "v64f16";
+      case SimdElem::BF16: return "v64bf16";
+      case SimdElem::F32: return "v64f32";
+      case SimdElem::I8: return "v64s8";
+      case SimdElem::U8: return "v64u8";
+      case SimdElem::I32: return "v64s32";
+   }
+   return "v64f32";
+}
+
+const char *simd_elem_metal_name(SimdElem e) {
+   switch (e) {
+      case SimdElem::F16: return "half";
+      case SimdElem::BF16: return "bfloat";
+      case SimdElem::F32: return "float";
+      case SimdElem::I8: return "char";
+      case SimdElem::U8: return "uchar";
+      case SimdElem::I32: return "int";
+   }
+   return "float";
+}
+
+struct SimdAirBuilder {
+   gm::air::AirModule mod;
+   uint32_t t_void = 0, t_i1 = 0, t_i8 = 0, t_i16 = 0, t_i32 = 0, t_i64 = 0;
+   uint32_t t_f16 = 0, t_bf16 = 0, t_f32 = 0;
+   uint32_t t_v2i32 = 0, t_v2i64 = 0;
+   uint32_t fn_idx = 0;
+
+   SimdAirBuilder() {
+      mod.target_triple = "air64_v28-apple-macosx26.7.0";
+      t_void = add_type({gm::air::TypeKind::Void});
+      t_i1 = add_int_type(1);
+      t_i8 = add_int_type(8);
+      t_i16 = add_int_type(16);
+      t_i32 = add_int_type(32);
+      t_i64 = add_int_type(64);
+      t_f16 = add_type({gm::air::TypeKind::Half});
+      t_bf16 = add_type({gm::air::TypeKind::BFloat16});
+      t_f32 = add_type({gm::air::TypeKind::Float});
+      t_v2i32 = add_vec_type(t_i32, 2);
+      t_v2i64 = add_vec_type(t_i64, 2);
+   }
+
+   uint32_t add_type(gm::air::AirType t) {
+      const uint32_t id = static_cast<uint32_t>(mod.types.size());
+      mod.types.push_back(std::move(t));
+      return id;
+   }
+   uint32_t add_int_type(uint32_t bits) {
+      gm::air::AirType t{};
+      t.kind = gm::air::TypeKind::Integer;
+      t.bit_width = bits;
+      return add_type(t);
+   }
+   uint32_t add_vec_type(uint32_t elem_tid, uint64_t count) {
+      gm::air::AirType t{};
+      t.kind = gm::air::TypeKind::Vector;
+      t.elem_type = elem_tid;
+      t.count = count;
+      return add_type(t);
+   }
+   uint32_t add_ptr_type(uint32_t elem_tid, uint32_t addr_space = 1u) {
+      gm::air::AirType t{};
+      t.kind = gm::air::TypeKind::Pointer;
+      t.elem_type = elem_tid;
+      t.addr_space = addr_space;
+      return add_type(t);
+   }
+   uint32_t add_fn_type(uint32_t ret_tid, std::vector<uint32_t> params) {
+      gm::air::AirType t{};
+      t.kind = gm::air::TypeKind::Function;
+      t.elem_type = ret_tid;
+      t.fields = std::move(params);
+      return add_type(t);
+   }
+   uint32_t scalar_type(SimdElem e) const {
+      switch (e) {
+         case SimdElem::F16: return t_f16;
+         case SimdElem::BF16: return t_bf16;
+         case SimdElem::F32: return t_f32;
+         case SimdElem::I8:
+         case SimdElem::U8: return t_i8;
+         case SimdElem::I32: return t_i32;
+      }
+      return t_f32;
+   }
+   uint32_t matrix_type(SimdElem e) { return add_vec_type(scalar_type(e), 64); }
+
+   uint32_t declare_fn(const std::string &name, uint32_t ret_tid, std::vector<uint32_t> params) {
+      const uint32_t fty = add_fn_type(ret_tid, std::move(params));
+      const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+      const uint32_t idx = static_cast<uint32_t>(mod.functions.size());
+      gm::air::AirFunction f{};
+      f.name = name;
+      f.value_id = vid;
+      f.func_type_id = fty;
+      f.is_declaration = true;
+      mod.functions.push_back(std::move(f));
+      mod.values.push_back({gm::air::ValueKind::Function, fty, idx});
+      return vid;
+   }
+
+   uint32_t add_const_int(uint32_t tid, uint64_t v) {
+      const uint32_t cid = static_cast<uint32_t>(mod.constants.size());
+      const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirConstant c{};
+      c.kind = gm::air::ValueKind::ConstInt;
+      c.type_id = tid;
+      c.int_val = v;
+      mod.constants.push_back(c);
+      mod.values.push_back({gm::air::ValueKind::ConstInt, tid, cid});
+      return vid;
+   }
+
+   uint32_t add_const_float(uint32_t tid, uint64_t raw_bits) {
+      const uint32_t cid = static_cast<uint32_t>(mod.constants.size());
+      const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirConstant c{};
+      c.kind = gm::air::ValueKind::ConstFloat;
+      c.type_id = tid;
+      c.int_val = raw_bits;
+      mod.constants.push_back(c);
+      mod.values.push_back({gm::air::ValueKind::ConstFloat, tid, cid});
+      return vid;
+   }
+
+   uint32_t add_const_null(uint32_t tid) {
+      const uint32_t cid = static_cast<uint32_t>(mod.constants.size());
+      const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirConstant c{};
+      c.kind = gm::air::ValueKind::ConstNull;
+      c.type_id = tid;
+      mod.constants.push_back(c);
+      mod.values.push_back({gm::air::ValueKind::ConstNull, tid, cid});
+      return vid;
+   }
+
+   uint32_t add_const_vec2_i32(int32_t x, int32_t y) {
+      const uint32_t vx = add_const_int(t_i32, static_cast<uint32_t>(x));
+      const uint32_t vy = add_const_int(t_i32, static_cast<uint32_t>(y));
+      const uint32_t cid = static_cast<uint32_t>(mod.constants.size());
+      const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirConstant c{};
+      c.kind = gm::air::ValueKind::ConstAggregate;
+      c.type_id = t_v2i32;
+      c.elems = {vx, vy};
+      mod.constants.push_back(std::move(c));
+      mod.values.push_back({gm::air::ValueKind::ConstAggregate, t_v2i32, cid});
+      return vid;
+   }
+
+   uint32_t add_const_vec2_i64(int64_t x, int64_t y) {
+      const uint32_t vx = add_const_int(t_i64, static_cast<uint64_t>(x));
+      const uint32_t vy = add_const_int(t_i64, static_cast<uint64_t>(y));
+      const uint32_t cid = static_cast<uint32_t>(mod.constants.size());
+      const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+      gm::air::AirConstant c{};
+      c.kind = gm::air::ValueKind::ConstAggregate;
+      c.type_id = t_v2i64;
+      c.elems = {vx, vy};
+      mod.constants.push_back(std::move(c));
+      mod.values.push_back({gm::air::ValueKind::ConstAggregate, t_v2i64, cid});
+      return vid;
+   }
+
+   struct KernelArgSpec {
+      uint32_t type_id;
+      gm::air::AirArgKind kind;
+      uint32_t loc;
+      uint32_t access;
+      uint32_t addr_space;
+      std::string type_name;
+      std::string arg_name;
+   };
+
+   void begin_kernel(const std::string &name, const std::vector<KernelArgSpec> &args,
+                     uint32_t wg_x, uint32_t wg_y, uint32_t wg_z) {
+      std::vector<uint32_t> ptys;
+      for (const auto &a : args) ptys.push_back(a.type_id);
+      const uint32_t fty = add_fn_type(t_void, ptys);
+      const uint32_t fvid = static_cast<uint32_t>(mod.values.size());
+      fn_idx = static_cast<uint32_t>(mod.functions.size());
+      gm::air::AirFunction f{};
+      f.name = name;
+      f.value_id = fvid;
+      f.func_type_id = fty;
+      f.is_declaration = false;
+      f.local_value_base = fvid + 1u;
+      f.blocks.resize(1);
+      f.blocks[0].index = 0;
+      for (size_t i = 0; i < args.size(); ++i) {
+         const uint32_t lidx = static_cast<uint32_t>(f.local_values.size());
+         const uint32_t avid = f.local_value_base + lidx;
+         f.arg_value_ids.push_back(avid);
+         f.arg_type_ids.push_back(args[i].type_id);
+         f.local_values.push_back({gm::air::ValueKind::Argument, args[i].type_id, static_cast<uint32_t>(i)});
+         f.inst_locs.push_back({0, 0});
+      }
+      mod.functions.push_back(std::move(f));
+      mod.values.push_back({gm::air::ValueKind::Function, fty, fn_idx});
+
+      gm::air::AirEntryPointMeta ep{};
+      ep.stage = gm::air::AirStage::Compute;
+      ep.func_val_id = fvid;
+      ep.func_name = name;
+      ep.reqd_workgroup_size[0] = wg_x;
+      ep.reqd_workgroup_size[1] = wg_y;
+      ep.reqd_workgroup_size[2] = wg_z;
+      for (size_t i = 0; i < args.size(); ++i) {
+         gm::air::AirArgMeta am{};
+         am.arg_index = static_cast<uint32_t>(i);
+         am.kind = args[i].kind;
+         am.location_index = args[i].loc;
+         am.has_location_index = (args[i].kind == gm::air::AirArgKind::Buffer);
+         am.address_space = args[i].addr_space;
+         am.access = args[i].access;
+         am.type_name = args[i].type_name;
+         am.arg_name = args[i].arg_name;
+         ep.inputs.push_back(std::move(am));
+      }
+      mod.entries.push_back(std::move(ep));
+   }
+
+   uint32_t arg_vid(size_t i) const { return mod.functions[fn_idx].arg_value_ids[i]; }
+
+   uint32_t emit_inst(gm::air::AirInst inst, bool has_result) {
+      auto &fn = mod.functions[fn_idx];
+      const uint32_t iidx = static_cast<uint32_t>(fn.blocks[0].insts.size());
+      if (has_result) {
+         const uint32_t lidx = static_cast<uint32_t>(fn.local_values.size());
+         const uint32_t vid = fn.local_value_base + lidx;
+         inst.value_id = vid;
+         fn.local_values.push_back({gm::air::ValueKind::Instruction, inst.type_id, lidx});
+         fn.inst_locs.push_back({0u, iidx});
+         fn.blocks[0].insts.push_back(std::move(inst));
+         return vid;
+      }
+      inst.value_id = 0u;
+      fn.blocks[0].insts.push_back(std::move(inst));
+      return 0u;
+   }
+
+   uint32_t emit_call(uint32_t callee_vid, std::vector<uint32_t> ops) {
+      const auto *fn = mod.lookup_function(callee_vid);
+      const uint32_t ret_tid = mod.types[fn->func_type_id].elem_type;
+      gm::air::AirInst inst{};
+      inst.kind = gm::air::InstKind::Call;
+      inst.type_id = ret_tid;
+      inst.aux_type_id = fn->func_type_id;
+      inst.callee_val_id = callee_vid;
+      inst.operands = std::move(ops);
+      return emit_inst(std::move(inst), ret_tid != t_void);
+   }
+
+   void finish_kernel() {
+      gm::air::AirInst ret{};
+      ret.kind = gm::air::InstKind::Ret;
+      ret.type_id = t_void;
+      emit_inst(std::move(ret), false);
+      mod.precompute_type_layouts();
+   }
+};
+
+struct ZeroLdsCaseResult {
+   bool ok = false;
+   uint32_t shared_size = UINT32_MAX;
+   bool uses_shared_mem = true;
+   size_t eval_matrix_muls = 0;
+   size_t eval_matrix_loads = 0;
+   gm_aco_compiled_shader gfx1200;
+   gm_aco_compiled_shader gfx1201;
+};
+
+ZeroLdsCaseResult
+run_zero_lds_case(const gm::air::AirModule &mod,
+                  const gm::air::AirEntryPointMeta &entry,
+                  uint32_t eval_threads,
+                  gm_test::HostMemory *mem,
+                  const std::vector<uint64_t> &slot_vas,
+                  bool override_local_size)
+{
+   ZeroLdsCaseResult out;
+   struct radeon_info rad0 = {};
+   nir_shader_compiler_options nopts0 = {};
+   if (!gm_mesa_init_gfx12_target(CHIP_GFX1200, &rad0, &nopts0)) return out;
+   gm::air::GmAirCompilerOptions copts;
+   copts.nir_options = &nopts0;
+   gm::air::GmAirLoweringOptions lopts;
+   if (override_local_size) {
+      lopts.local_size_override[0] = eval_threads;
+      lopts.local_size_override[1] = 1;
+      lopts.local_size_override[2] = 1;
+   }
+   auto lowered = gm::air::lower_air_to_nir(copts, mod, entry, lopts);
+   if (lowered.status != gm::air::GM_AIR_OK || !lowered.nir) {
+      std::fprintf(stderr, "FAIL [%s]: lower_air_to_nir: %s\n", entry.func_name.c_str(), lowered.error_detail.c_str());
+      return out;
+   }
+   nir_validate_shader(lowered.nir, "test_zero_lds_simd_matrix_wmma");
+   out.shared_size = lowered.nir->info.shared_size;
+   out.uses_shared_mem = lowered.meta.uses_shared_mem;
+
+   if (mem) {
+      // If workgroup_size_variable was true (0,0,0), temporarily set workgroup_size for host eval only.
+      const uint32_t saved_wg[3] = {lowered.nir->info.workgroup_size[0],
+                                    lowered.nir->info.workgroup_size[1],
+                                    lowered.nir->info.workgroup_size[2]};
+      if (saved_wg[0] == 0) {
+         lowered.nir->info.workgroup_size[0] = eval_threads;
+         lowered.nir->info.workgroup_size[1] = 1;
+         lowered.nir->info.workgroup_size[2] = 1;
+      }
+      std::vector<uint8_t> table(256, 0);
+      std::memcpy(table.data(), slot_vas.data(), std::min<size_t>(slot_vas.size(), 31) * 8);
+      gm_test::NirGroupEval eval(lowered.nir, *mem, table, slot_vas);
+      if (!eval.run(0, 0, 0)) {
+         std::fprintf(stderr, "FAIL [%s]: NirGroupEval: %s\n", entry.func_name.c_str(), eval.error.c_str());
+         ralloc_free(lowered.nir);
+         return out;
+      }
+      out.eval_matrix_muls = eval.matrix_muls;
+      out.eval_matrix_loads = eval.matrix_loads;
+      lowered.nir->info.workgroup_size[0] = saved_wg[0];
+      lowered.nir->info.workgroup_size[1] = saved_wg[1];
+      lowered.nir->info.workgroup_size[2] = saved_wg[2];
+   }
+   ralloc_free(lowered.nir);
+
+   const uint32_t ls[3] = {eval_threads, 1u, 1u};
+   out.gfx1200 = compile_air_kernel(CHIP_GFX1200, mod, entry, true, override_local_size ? ls : nullptr);
+   out.gfx1201 = compile_air_kernel(CHIP_GFX1201, mod, entry, true, override_local_size ? ls : nullptr);
+   out.ok = out.gfx1200.ok && out.gfx1201.ok;
+   if (!out.ok) {
+      std::fprintf(stderr, "FAIL [%s]: ACO compile gfx1200='%s' gfx1201='%s'\n",
+                   entry.func_name.c_str(), out.gfx1200.error.c_str(), out.gfx1201.error.c_str());
+   }
+   return out;
+}
+
+void
+test_zero_lds_simd_matrix_wmma()
+{
+   std::printf("=== Zero-LDS GFX12 simdgroup_matrix WMMA + Direct-Load Suite ===\n");
+   constexpr uint64_t kVA_A = 0x1000000ull;
+   constexpr uint64_t kVA_B = 0x2000000ull;
+   constexpr uint64_t kVA_C = 0x3000000ull;
+   constexpr uint64_t kVA_D = 0x4000000ull;
+
+   auto has_ds_op = [](const std::string &asm_str) {
+      return asm_str.find("ds_write") != std::string::npos ||
+             asm_str.find("ds_store") != std::string::npos ||
+             asm_str.find("ds_read") != std::string::npos ||
+             asm_str.find("ds_load") != std::string::npos;
+   };
+
+   auto check_compiled_zero_lds = [&](const char *label, const ZeroLdsCaseResult &r,
+                                      const char *wmma_isa, const char *load_isa = nullptr) -> bool {
+      if (!r.ok) { ++g_fail; return false; }
+      if (r.shared_size != 0u || r.uses_shared_mem) {
+         std::fprintf(stderr, "FAIL [%s]: expected shared_size==0 & !uses_shared_mem, got %u/%d\n",
+                      label, r.shared_size, r.uses_shared_mem ? 1 : 0);
+         ++g_fail; return false;
+      }
+      for (const auto &[fam, sh] : std::vector<std::pair<const char *, const gm_aco_compiled_shader *>>{
+               {"gfx1200", &r.gfx1200}, {"gfx1201", &r.gfx1201}}) {
+         if (sh->wave_size != 32 || sh->config.lds_size != 0u ||
+             sh->disasm.find(wmma_isa) == std::string::npos ||
+             has_ds_op(sh->disasm) || sh->disasm.find("s_barrier") != std::string::npos) {
+            std::fprintf(stderr, "FAIL [%s %s]: wave=%u lds=%u expected='%s' ds=%d bar=%d\n",
+                         label, fam, sh->wave_size, sh->config.lds_size, wmma_isa,
+                         has_ds_op(sh->disasm) ? 1 : 0,
+                         sh->disasm.find("s_barrier") != std::string::npos ? 1 : 0);
+            ++g_fail; return false;
+         }
+         if (load_isa) {
+            const char *alt = nullptr;
+            if (std::strcmp(load_isa, "global_load_b128") == 0) alt = "global_load_dwordx4";
+            else if (std::strcmp(load_isa, "global_load_b64") == 0) alt = "global_load_dwordx2";
+            const bool found = sh->disasm.find(load_isa) != std::string::npos ||
+                               (alt && sh->disasm.find(alt) != std::string::npos);
+            if (!found) {
+               std::fprintf(stderr, "FAIL [%s %s]: expected '%s' in disasm:\n%s\n",
+                            label, fam, load_isa, sh->disasm.c_str());
+               ++g_fail; return false;
+            }
+         }
+      }
+      return true;
+   };
+
+   // 1. All hardware dtype combinations + non-zero C accumulator + 512 threads + variable WG + NT direct load
+   struct GemmSpec {
+      const char *name;
+      SimdElem ab;
+      SimdElem cd;
+      const char *wmma_isa;
+      const char *load_isa;
+      uint32_t wg_x;
+      bool variable_wg;
+      bool trans_b;
+      bool load_c;
+      int init_c_mode; // 0 = zero, 1 = init_filled(3), 2 = init_diag(2)
+   };
+   const GemmSpec specs[] = {
+      {"f16_f32_zero_acc",    SimdElem::F16,  SimdElem::F32,  "v_wmma_f32_16x16x16_f16",  "global_load_b128", 32,  false, false, false, 0},
+      {"f16_f32_nonzero_c",   SimdElem::F16,  SimdElem::F32,  "v_wmma_f32_16x16x16_f16",  "global_load_b128", 32,  false, false, true,  0},
+      {"f16_f32_filled_c",    SimdElem::F16,  SimdElem::F32,  "v_wmma_f32_16x16x16_f16",  "global_load_b128", 32,  false, false, false, 1},
+      {"f16_f32_diag_c",      SimdElem::F16,  SimdElem::F32,  "v_wmma_f32_16x16x16_f16",  "global_load_b128", 32,  false, false, false, 2},
+      {"f16_f16_nonzero_c",   SimdElem::F16,  SimdElem::F16,  "v_wmma_f16_16x16x16_f16",  "global_load_b128", 32,  false, false, true,  0},
+      {"bf16_f32_nonzero_c",  SimdElem::BF16, SimdElem::F32,  "v_wmma_f32_16x16x16_bf16", "global_load_b128", 32,  false, false, true,  0},
+      {"bf16_bf16_nonzero_c", SimdElem::BF16, SimdElem::BF16, "v_wmma_bf16_16x16x16_bf16","global_load_b128", 32,  false, false, true,  0},
+      {"i8_i32_signed",       SimdElem::I8,   SimdElem::I32,  "v_wmma_i32_16x16x16_iu8",  "global_load_b64",  32,  false, false, true,  0},
+      {"u8_i32_unsigned",     SimdElem::U8,   SimdElem::I32,  "v_wmma_i32_16x16x16_iu8",  "global_load_b64",  32,  false, false, true,  0},
+      {"f16_f32_wg512",       SimdElem::F16,  SimdElem::F32,  "v_wmma_f32_16x16x16_f16",  "global_load_b128", 512, false, false, true,  0},
+      {"f16_f32_var_wg",      SimdElem::F16,  SimdElem::F32,  "v_wmma_f32_16x16x16_f16",  "global_load_b128", 0,   true,  false, true,  0},
+      {"f16_f32_nt_direct",   SimdElem::F16,  SimdElem::F32,  "v_wmma_f32_16x16x16_f16",  "global_load_b128", 32,  false, true,  true,  0},
+   };
+
+   for (const auto &sp : specs) {
+      SimdAirBuilder b;
+      const uint32_t sab = b.scalar_type(sp.ab), scd = b.scalar_type(sp.cd);
+      const uint32_t pab = b.add_ptr_type(sab, 1), pcd = b.add_ptr_type(scd, 1);
+      const uint32_t mab = b.matrix_type(sp.ab), mcd = b.matrix_type(sp.cd);
+
+      const uint32_t fn_load_ab = b.declare_fn(
+         std::string("air.simdgroup_matrix_8x8_load.") + simd_elem_suffix(sp.ab),
+         mab, {pab, b.t_v2i32, b.t_i64, b.t_i1});
+      const uint32_t fn_load_cd = b.declare_fn(
+         std::string("air.simdgroup_matrix_8x8_load.") + simd_elem_suffix(sp.cd),
+         mcd, {pcd, b.t_v2i32, b.t_i64, b.t_i1});
+      const uint32_t fn_init_filled = b.declare_fn(
+         std::string("air.simdgroup_matrix_8x8_init_filled.") + simd_elem_suffix(sp.cd),
+         mcd, {scd});
+      const uint32_t fn_init_diag = b.declare_fn(
+         std::string("air.simdgroup_matrix_8x8_init_diag.") + simd_elem_suffix(sp.cd),
+         mcd, {scd});
+      const uint32_t fn_mac = b.declare_fn(
+         std::string("air.simdgroup_matrix_8x8_multiply_accumulate.") + simd_elem_v64_suffix(sp.cd) +
+            "." + simd_elem_v64_suffix(sp.ab) + "." + simd_elem_v64_suffix(sp.ab) + "." + simd_elem_v64_suffix(sp.cd),
+         mcd, {mab, mab, mcd});
+      const uint32_t fn_store = b.declare_fn(
+         std::string("air.simdgroup_matrix_8x8_store.") + simd_elem_suffix(sp.cd),
+         b.t_void, {mcd, pcd, b.t_v2i32, b.t_i64, b.t_i1});
+
+      const uint32_t c_orig = b.add_const_vec2_i32(0, 0);
+      const uint32_t c_stride8 = b.add_const_int(b.t_i64, 8);
+      const uint32_t c_false = b.add_const_int(b.t_i1, 0);
+      const uint32_t c_true = b.add_const_int(b.t_i1, 1);
+      const uint32_t c_zero_m = b.add_const_null(mcd);
+      const uint32_t c_val3 = (sp.cd == SimdElem::I32)
+                                  ? b.add_const_int(scd, 3)
+                                  : b.add_const_float(scd, simd_encode(sp.cd, 3.0));
+      const uint32_t c_val2 = (sp.cd == SimdElem::I32)
+                                  ? b.add_const_int(scd, 2)
+                                  : b.add_const_float(scd, simd_encode(sp.cd, 2.0));
+
+      b.begin_kernel(sp.name,
+                     {{pab, gm::air::AirArgKind::Buffer, 0, 1, 1, simd_elem_metal_name(sp.ab), "a"},
+                      {pab, gm::air::AirArgKind::Buffer, 1, 1, 1, simd_elem_metal_name(sp.ab), "b"},
+                      {pcd, gm::air::AirArgKind::Buffer, 2, 1, 1, simd_elem_metal_name(sp.cd), "c"},
+                      {pcd, gm::air::AirArgKind::Buffer, 3, 2, 1, simd_elem_metal_name(sp.cd), "d"}},
+                     sp.variable_wg ? 0u : sp.wg_x, sp.variable_wg ? 0u : 1u, sp.variable_wg ? 0u : 1u);
+      const uint32_t ma = b.emit_call(fn_load_ab, {b.arg_vid(0), c_orig, c_stride8, c_false});
+      const uint32_t mb = b.emit_call(fn_load_ab, {b.arg_vid(1), c_orig, c_stride8, sp.trans_b ? c_true : c_false});
+      uint32_t mc = c_zero_m;
+      if (sp.load_c) mc = b.emit_call(fn_load_cd, {b.arg_vid(2), c_orig, c_stride8, c_false});
+      else if (sp.init_c_mode == 1) mc = b.emit_call(fn_init_filled, {c_val3});
+      else if (sp.init_c_mode == 2) mc = b.emit_call(fn_init_diag, {c_val2});
+      const uint32_t md = b.emit_call(fn_mac, {ma, mb, mc});
+      b.emit_call(fn_store, {md, b.arg_vid(3), c_orig, c_stride8, c_false});
+      b.finish_kernel();
+
+      gm_test::HostMemory mem;
+      const unsigned ab_bytes = simd_elem_bits(sp.ab) / 8u;
+      const unsigned cd_bytes = simd_elem_bits(sp.cd) / 8u;
+      std::vector<uint8_t> ba(64 * ab_bytes), bb(64 * ab_bytes), bc(64 * cd_bytes), bd(64 * cd_bytes, 0xaa);
+      double A[8][8], B[8][8], C[8][8];
+      for (int r = 0; r < 8; ++r) {
+         for (int c = 0; c < 8; ++c) {
+            double va = 0.0, vb = 0.0, vc = 0.0;
+            if (sp.ab == SimdElem::U8) {
+               // Deliberately use values >= 128 to prove unsigned u8 (not signed i8!) semantics.
+               va = 128 + ((r * 7 + c * 11 + 3) % 100);
+               vb = 130 + ((r * 13 + c * 5 + 1) % 90);
+            } else {
+               va = static_cast<double>(((r * 5 + c * 3 + 1) % 7) - 3);
+               vb = static_cast<double>(((r * 3 + c * 7 + 2) % 7) - 3);
+            }
+            vc = sp.load_c ? static_cast<double>(((r * 11 + c * 2) % 9) - 4)
+                           : (sp.init_c_mode == 1 ? 3.0 : (sp.init_c_mode == 2 && r == c ? 2.0 : 0.0));
+            A[r][c] = va;
+            B[r][c] = vb;
+            C[r][c] = vc;
+            const uint32_t wa = simd_encode(sp.ab, va);
+            const uint32_t wb = simd_encode(sp.ab, vb);
+            const uint32_t wc = simd_encode(sp.cd, vc);
+            std::memcpy(&ba[(r * 8 + c) * ab_bytes], &wa, ab_bytes);
+            std::memcpy(&bb[(r * 8 + c) * ab_bytes], &wb, ab_bytes);
+            std::memcpy(&bc[(r * 8 + c) * cd_bytes], &wc, cd_bytes);
+         }
+      }
+      mem.add(kVA_A, ba.data(), ba.size());
+      mem.add(kVA_B, bb.data(), bb.size());
+      mem.add(kVA_C, bc.data(), bc.size());
+      mem.add(kVA_D, bd.data(), bd.size());
+
+      const uint32_t eval_wg = sp.variable_wg ? 32u : sp.wg_x;
+      auto res = run_zero_lds_case(b.mod, b.mod.entries[0], eval_wg, &mem,
+                                   {kVA_A, kVA_B, kVA_C, kVA_D}, false);
+      if (!check_compiled_zero_lds(sp.name, res, sp.wmma_isa, sp.load_isa)) continue;
+      CHECK(res.eval_matrix_muls == 1u, sp.name);
+      // For NT direct load (both A row-major and B transposed), both inputs load directly via 128-bit loads.
+      if (sp.trans_b) {
+         auto count_all = [&](const char *s) {
+            size_t cnt = 0, pos = 0, len = std::strlen(s);
+            while ((pos = res.gfx1200.disasm.find(s, pos)) != std::string::npos) { ++cnt; pos += len; }
+            return cnt;
+         };
+         const size_t b128_cnt = count_all("global_load_b128") + count_all("global_load_dwordx4");
+         CHECK(b128_cnt >= 2u, "NT direct load must emit >= 2 128-bit global loads (both A and B)");
+      }
+
+      bool exact = true;
+      for (int r = 0; r < 8 && exact; ++r) {
+         for (int c = 0; c < 8 && exact; ++c) {
+            double expected = C[r][c];
+            for (int k = 0; k < 8; ++k) {
+               const double bval = sp.trans_b ? B[c][k] : B[k][c];
+               expected += A[r][k] * bval;
+            }
+            expected = simd_decode(sp.cd, simd_encode(sp.cd, expected));
+            uint32_t w = 0;
+            std::memcpy(&w, mem.at(kVA_D + (r * 8 + c) * cd_bytes, cd_bytes), cd_bytes);
+            const double got = simd_decode(sp.cd, w);
+            if (got != expected) {
+               std::fprintf(stderr, "FAIL [%s]: D[%d][%d] got=%g expected=%g\n", sp.name, r, c, got, expected);
+               exact = false;
+            }
+         }
+      }
+      CHECK(exact, sp.name);
+      std::printf("  [PASS] %-24s lds=0 vgpr=%u code_dw=%zu (gfx1200+gfx1201+math)\n",
+                  sp.name, res.gfx1200.config.num_vgprs, res.gfx1200.code.size());
+      ++g_pass;
+   }
+
+   // 2. thread_elements() readback directly from a hardware WMMA accumulator (zero LDS!)
+   {
+      SimdAirBuilder b;
+      const uint32_t pf16 = b.add_ptr_type(b.t_f16, 1), pf32 = b.add_ptr_type(b.t_f32, 1);
+      const uint32_t mf16 = b.matrix_type(SimdElem::F16), mf32 = b.matrix_type(SimdElem::F32);
+      const uint32_t fn_load = b.declare_fn("air.simdgroup_matrix_8x8_load.f16", mf16, {pf16, b.t_v2i32, b.t_i64, b.t_i1});
+      const uint32_t fn_mac = b.declare_fn("air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32",
+                                           mf32, {mf16, mf16, mf32});
+      const uint32_t c_orig = b.add_const_vec2_i32(0, 0), c_s8 = b.add_const_int(b.t_i64, 8);
+      const uint32_t c_false = b.add_const_int(b.t_i1, 0), c_z = b.add_const_null(mf32);
+      const uint32_t c_i64_0 = b.add_const_int(b.t_i64, 0), c_i64_1 = b.add_const_int(b.t_i64, 1);
+      const uint32_t c_i32_1 = b.add_const_int(b.t_i32, 1);
+
+      b.begin_kernel("wmma_thread_elements_readback",
+                     {{pf16, gm::air::AirArgKind::Buffer, 0, 1, 1, "half", "a"},
+                      {pf16, gm::air::AirArgKind::Buffer, 1, 1, 1, "half", "b"},
+                      {pf32, gm::air::AirArgKind::Buffer, 2, 2, 1, "float", "out"},
+                      {b.t_i32, gm::air::AirArgKind::ThreadIndexInSimdgroup, 0, 0, 0, "uint", "lane"}},
+                     32, 1, 1);
+      const uint32_t ma = b.emit_call(fn_load, {b.arg_vid(0), c_orig, c_s8, c_false});
+      const uint32_t mb = b.emit_call(fn_load, {b.arg_vid(1), c_orig, c_s8, c_false});
+      const uint32_t md = b.emit_call(fn_mac, {ma, mb, c_z});
+      // Extract thread_elements()[0] and [1] from hardware cmat_var and write out[lane*2 + 0/1].
+      gm::air::AirInst ex0{gm::air::InstKind::ExtractElement};
+      ex0.type_id = b.t_f32; ex0.operands = {md, c_i64_0};
+      const uint32_t e0 = b.emit_inst(ex0, true);
+      gm::air::AirInst ex1{gm::air::InstKind::ExtractElement};
+      ex1.type_id = b.t_f32; ex1.operands = {md, c_i64_1};
+      const uint32_t e1 = b.emit_inst(ex1, true);
+      gm::air::AirInst dbl{gm::air::InstKind::BinOp};
+      dbl.type_id = b.t_i32; dbl.opcode = 0u; /* add(lane, lane) = lane * 2 */ dbl.operands = {b.arg_vid(3), b.arg_vid(3)};
+      const uint32_t idx0 = b.emit_inst(dbl, true);
+      gm::air::AirInst add1{gm::air::InstKind::BinOp};
+      add1.type_id = b.t_i32; add1.opcode = 0u; /* add */ add1.operands = {idx0, c_i32_1};
+      const uint32_t idx1 = b.emit_inst(add1, true);
+      gm::air::AirInst gep0{gm::air::InstKind::Gep};
+      gep0.type_id = pf32; gep0.aux_type_id = b.t_f32; gep0.inbounds = true; gep0.operands = {b.arg_vid(2), idx0};
+      const uint32_t p0 = b.emit_inst(gep0, true);
+      gm::air::AirInst gep1{gm::air::InstKind::Gep};
+      gep1.type_id = pf32; gep1.aux_type_id = b.t_f32; gep1.inbounds = true; gep1.operands = {b.arg_vid(2), idx1};
+      const uint32_t p1 = b.emit_inst(gep1, true);
+      gm::air::AirInst st0{gm::air::InstKind::Store};
+      st0.type_id = b.t_void; st0.alignment = 4; st0.operands = {p0, e0};
+      b.emit_inst(st0, false);
+      gm::air::AirInst st1{gm::air::InstKind::Store};
+      st1.type_id = b.t_void; st1.alignment = 4; st1.operands = {p1, e1};
+      b.emit_inst(st1, false);
+      b.finish_kernel();
+
+      gm_test::HostMemory mem;
+      std::vector<uint8_t> ba(64 * 2), bb(64 * 2), bout(64 * 4, 0);
+      double A[8][8], B[8][8];
+      for (int r = 0; r < 8; ++r) {
+         for (int c = 0; c < 8; ++c) {
+            A[r][c] = ((r * 3 + c * 5) % 7) - 3;
+            B[r][c] = ((r * 7 + c * 2 + 1) % 7) - 3;
+            uint16_t ha = static_cast<uint16_t>(simd_encode(SimdElem::F16, A[r][c]));
+            uint16_t hb = static_cast<uint16_t>(simd_encode(SimdElem::F16, B[r][c]));
+            std::memcpy(&ba[(r * 8 + c) * 2], &ha, 2);
+            std::memcpy(&bb[(r * 8 + c) * 2], &hb, 2);
+         }
+      }
+      mem.add(kVA_A, ba.data(), ba.size());
+      mem.add(kVA_B, bb.data(), bb.size());
+      mem.add(kVA_D, bout.data(), bout.size());
+      auto res = run_zero_lds_case(b.mod, b.mod.entries[0], 32, &mem, {kVA_A, kVA_B, kVA_D}, false);
+      CHECK(check_compiled_zero_lds("wmma_thread_elements_readback", res, "v_wmma_f32_16x16x16_f16"),
+            "wmma_thread_elements_readback compile");
+      bool exact = true;
+      for (uint32_t lane = 0; lane < 32 && exact; ++lane) {
+         const uint32_t row = ((lane >> 1) & 3u) | ((lane >> 2) & 4u);
+         const uint32_t col = (((lane >> 2) & 2u) | (lane & 1u)) * 2u;
+         for (uint32_t e = 0; e < 2 && exact; ++e) {
+            double expected = 0.0;
+            for (int k = 0; k < 8; ++k) expected += A[row][k] * B[k][col + e];
+            float got = 0.0f;
+            std::memcpy(&got, mem.at(kVA_D + (lane * 2 + e) * 4, 4), 4);
+            if (static_cast<double>(got) != expected) {
+               std::fprintf(stderr, "FAIL [thread_elements]: lane=%u e=%u (r=%u c=%u) got=%g exp=%g\n",
+                            lane, e, row, col + e, got, expected);
+               exact = false;
+            }
+         }
+      }
+      CHECK(exact, "wmma_thread_elements_readback math");
+      std::printf("  [PASS] %-24s lds=0 vgpr=%u code_dw=%zu (gfx1200+gfx1201+math)\n",
+                  "wmma_thread_elements", res.gfx1200.config.num_vgprs, res.gfx1200.code.size());
+      ++g_pass;
+   }
+
+   // 3. Chained multiply_accumulate: D0 = C + A*B (acc->acc, acc->USE_A, acc->USE_B)
+   {
+      SimdAirBuilder b;
+      const uint32_t pf16 = b.add_ptr_type(b.t_f16, 1);
+      const uint32_t mf16 = b.matrix_type(SimdElem::F16);
+      const uint32_t fn_load = b.declare_fn("air.simdgroup_matrix_8x8_load.f16", mf16, {pf16, b.t_v2i32, b.t_i64, b.t_i1});
+      const uint32_t fn_mac = b.declare_fn("air.simdgroup_matrix_8x8_multiply_accumulate.v64f16.v64f16.v64f16.v64f16",
+                                           mf16, {mf16, mf16, mf16});
+      const uint32_t fn_store = b.declare_fn("air.simdgroup_matrix_8x8_store.f16", b.t_void, {mf16, pf16, b.t_v2i32, b.t_i64, b.t_i1});
+      const uint32_t c_orig = b.add_const_vec2_i32(0, 0), c_s8 = b.add_const_int(b.t_i64, 8), c_f = b.add_const_int(b.t_i1, 0);
+      const uint32_t c_z = b.add_const_null(mf16);
+
+      b.begin_kernel("wmma_chain_f16_acc_a_b",
+                     {{pf16, gm::air::AirArgKind::Buffer, 0, 1, 1, "half", "a"},
+                      {pf16, gm::air::AirArgKind::Buffer, 1, 1, 1, "half", "b"},
+                      {pf16, gm::air::AirArgKind::Buffer, 2, 1, 1, "half", "c"},
+                      {pf16, gm::air::AirArgKind::Buffer, 3, 2, 1, "half", "d"}},
+                     32, 1, 1);
+      const uint32_t ma = b.emit_call(fn_load, {b.arg_vid(0), c_orig, c_s8, c_f});
+      const uint32_t mb = b.emit_call(fn_load, {b.arg_vid(1), c_orig, c_s8, c_f});
+      const uint32_t mc = b.emit_call(fn_load, {b.arg_vid(2), c_orig, c_s8, c_f});
+      // d0 = c + a * b (acc), d1 = d0 + a * b (acc->acc), d2 = a * d1 (acc->USE_B, zero-permute!), d3 = d2 * b (acc->USE_A)
+      const uint32_t d0 = b.emit_call(fn_mac, {ma, mb, mc});
+      const uint32_t d1 = b.emit_call(fn_mac, {ma, mb, d0});
+      const uint32_t d2 = b.emit_call(fn_mac, {ma, d1, c_z});
+      const uint32_t d3 = b.emit_call(fn_mac, {d2, mb, c_z});
+      b.emit_call(fn_store, {d3, b.arg_vid(3), c_orig, c_s8, c_f});
+      b.finish_kernel();
+
+      gm_test::HostMemory mem;
+      std::vector<uint8_t> ba(64 * 2), bb(64 * 2), bc(64 * 2), bd(64 * 2, 0);
+      double A[8][8], B[8][8], C[8][8], D0[8][8], D1[8][8], D2[8][8], D3[8][8];
+      for (int r = 0; r < 8; ++r)
+         for (int c = 0; c < 8; ++c) {
+            A[r][c] = ((r + c) % 3) - 1; // small exact ints so 4-stage f16 stays exact
+            B[r][c] = ((r * 2 + c) % 3) - 1;
+            C[r][c] = ((r + c * 2) % 3) - 1;
+            uint16_t ha = static_cast<uint16_t>(simd_encode(SimdElem::F16, A[r][c]));
+            uint16_t hb = static_cast<uint16_t>(simd_encode(SimdElem::F16, B[r][c]));
+            uint16_t hc = static_cast<uint16_t>(simd_encode(SimdElem::F16, C[r][c]));
+            std::memcpy(&ba[(r * 8 + c) * 2], &ha, 2);
+            std::memcpy(&bb[(r * 8 + c) * 2], &hb, 2);
+            std::memcpy(&bc[(r * 8 + c) * 2], &hc, 2);
+         }
+      auto mul8 = [](double out[8][8], const double x[8][8], const double y[8][8], const double add[8][8]) {
+         for (int r = 0; r < 8; ++r)
+            for (int c = 0; c < 8; ++c) {
+               double s = add ? add[r][c] : 0.0;
+               for (int k = 0; k < 8; ++k) s += x[r][k] * y[k][c];
+               out[r][c] = simd_decode(SimdElem::F16, simd_encode(SimdElem::F16, s));
+            }
+      };
+      mul8(D0, A, B, C);
+      mul8(D1, A, B, D0);
+      mul8(D2, A, D1, nullptr);
+      mul8(D3, D2, B, nullptr);
+
+      mem.add(kVA_A, ba.data(), ba.size());
+      mem.add(kVA_B, bb.data(), bb.size());
+      mem.add(kVA_C, bc.data(), bc.size());
+      mem.add(kVA_D, bd.data(), bd.size());
+      auto res = run_zero_lds_case(b.mod, b.mod.entries[0], 32, &mem, {kVA_A, kVA_B, kVA_C, kVA_D}, false);
+      CHECK(check_compiled_zero_lds("wmma_chain_f16_acc_a_b", res, "v_wmma_f16_16x16x16_f16"),
+            "wmma_chain_f16_acc_a_b compile");
+      CHECK(res.eval_matrix_muls == 4u, "wmma_chain_f16_acc_a_b expected 4 matrix_muls");
+      bool exact = true;
+      for (int r = 0; r < 8 && exact; ++r)
+         for (int c = 0; c < 8 && exact; ++c) {
+            uint16_t w = 0;
+            std::memcpy(&w, mem.at(kVA_D + (r * 8 + c) * 2, 2), 2);
+            if (simd_decode(SimdElem::F16, w) != D3[r][c]) {
+               std::fprintf(stderr, "FAIL [chain]: D3[%d][%d] got=%g exp=%g\n",
+                            r, c, simd_decode(SimdElem::F16, w), D3[r][c]);
+               exact = false;
+            }
+         }
+      CHECK(exact, "wmma_chain_f16_acc_a_b math");
+      std::printf("  [PASS] %-24s lds=0 vgpr=%u code_dw=%zu (4x WMMA acc/A/B chain)\n",
+                  "wmma_chain_f16_acc_a_b", res.gfx1200.config.num_vgprs, res.gfx1200.code.size());
+      ++g_pass;
+   }
+
+   // 4. Hardware transposed nir_cmat_load (global_load_tr_b128) on 16x16-proven bounds + 2x2 sibling loads
+   //    with huge outer-quadrant sentinel values (77.0) proving outer rows/cols 8..15 are cleanly masked to 0!
+   for (int mode = 0; mode < 2; ++mode) {
+      const char *kname = mode == 0 ? "wmma_tr_load_bounds16" : "wmma_tr_load_2x2_quad";
+      SimdAirBuilder b;
+      const uint32_t pf16 = b.add_ptr_type(b.t_f16, 1), pf32 = b.add_ptr_type(b.t_f32, 1);
+      const uint32_t mf16 = b.matrix_type(SimdElem::F16), mf32 = b.matrix_type(SimdElem::F32);
+      const uint32_t fn_load3 = b.declare_fn("air.simdgroup_matrix_8x8_load.v64f16.p1f16",
+                                             mf16, {pf16, b.t_v2i64, b.t_v2i64, b.t_v2i64});
+      const uint32_t fn_mac = b.declare_fn("air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32",
+                                           mf32, {mf16, mf16, mf32});
+      const uint32_t fn_store = b.declare_fn("air.simdgroup_matrix_8x8_store.v64f32.p1f32",
+                                             b.t_void, {mf32, pf32, b.t_v2i64, b.t_v2i64, b.t_v2i64});
+      const uint32_t bnd_big = b.add_const_vec2_i64(32, 32);
+      const uint32_t bnd_small = b.add_const_vec2_i64(8, 8);
+      const uint32_t str32 = b.add_const_vec2_i64(1, 32);
+      const uint32_t str8 = b.add_const_vec2_i64(1, 8);
+      const uint32_t o00 = b.add_const_vec2_i64(0, 0);
+      const uint32_t o80 = b.add_const_vec2_i64(8, 0);
+      const uint32_t o08 = b.add_const_vec2_i64(0, 8);
+      const uint32_t o88 = b.add_const_vec2_i64(8, 8);
+      const uint32_t c_z = b.add_const_null(mf32);
+
+      b.begin_kernel(kname,
+                     {{pf16, gm::air::AirArgKind::Buffer, 0, 1, 1, "half", "a"},
+                      {pf16, gm::air::AirArgKind::Buffer, 1, 1, 1, "half", "b"},
+                      {pf32, gm::air::AirArgKind::Buffer, 2, 2, 1, "float", "d"}},
+                     32, 1, 1);
+      const uint32_t bnd = (mode == 0) ? bnd_big : bnd_small;
+      const uint32_t ma = b.emit_call(fn_load3, {b.arg_vid(0), bnd, str32, o00});
+      const uint32_t mb00 = b.emit_call(fn_load3, {b.arg_vid(1), bnd, str32, o00});
+      if (mode == 1) {
+         // Load the other 3 quadrants of the 2x2 16x16 B tile in the same block!
+         (void)b.emit_call(fn_load3, {b.arg_vid(1), bnd_small, str32, o80});
+         (void)b.emit_call(fn_load3, {b.arg_vid(1), bnd_small, str32, o08});
+         (void)b.emit_call(fn_load3, {b.arg_vid(1), bnd_small, str32, o88});
+      }
+      const uint32_t md = b.emit_call(fn_mac, {ma, mb00, c_z});
+      b.emit_call(fn_store, {md, b.arg_vid(2), bnd_small, str8, o00});
+      b.finish_kernel();
+
+      gm_test::HostMemory mem;
+      std::vector<uint8_t> ba(32 * 32 * 2), bb(32 * 32 * 2), bd(64 * 4, 0);
+      double A[8][8], B[8][8];
+      for (int r = 0; r < 32; ++r) {
+         for (int c = 0; c < 32; ++c) {
+            const bool in8 = r < 8 && c < 8;
+            const double va = in8 ? static_cast<double>(((r * 5 + c * 3) % 7) - 3) : 77.0;
+            const double vb = in8 ? static_cast<double>(((r * 2 + c * 7 + 1) % 7) - 3) : 77.0;
+            if (in8) { A[r][c] = va; B[r][c] = vb; }
+            uint16_t ha = static_cast<uint16_t>(simd_encode(SimdElem::F16, va));
+            uint16_t hb = static_cast<uint16_t>(simd_encode(SimdElem::F16, vb));
+            std::memcpy(&ba[(r * 32 + c) * 2], &ha, 2);
+            std::memcpy(&bb[(r * 32 + c) * 2], &hb, 2);
+         }
+      }
+      mem.add(kVA_A, ba.data(), ba.size());
+      mem.add(kVA_B, bb.data(), bb.size());
+      mem.add(kVA_D, bd.data(), bd.size());
+      auto res = run_zero_lds_case(b.mod, b.mod.entries[0], 32, &mem, {kVA_A, kVA_B, kVA_D}, false);
+      CHECK(check_compiled_zero_lds(kname, res, "v_wmma_f32_16x16x16_f16", "global_load_tr_b128"), kname);
+      CHECK(res.eval_matrix_loads >= 1u, "expected nir_cmat_load for 16x16-proven B tile");
+      bool exact = true;
+      for (int r = 0; r < 8 && exact; ++r)
+         for (int c = 0; c < 8 && exact; ++c) {
+            double exp = 0.0;
+            for (int k = 0; k < 8; ++k) exp += A[r][k] * B[k][c];
+            float got = 0.0f;
+            std::memcpy(&got, mem.at(kVA_D + (r * 8 + c) * 4, 4), 4);
+            if (static_cast<double>(got) != exp) {
+               std::fprintf(stderr, "FAIL [%s]: D[%d][%d] got=%g exp=%g (outer quadrant leak?)\n",
+                            kname, r, c, got, exp);
+               exact = false;
+            }
+         }
+      CHECK(exact, kname);
+      std::printf("  [PASS] %-24s lds=0 global_load_tr_b128=1 code_dw=%zu (gfx1200+gfx1201+math)\n",
+                  kname, res.gfx1200.code.size());
+      ++g_pass;
+   }
+
+   // 5. Intervening-store hazard invalidation: load(A) -> store 999.0h to A[0] -> mac(A, B, 0)
+   //    Must invalidate direct-load provenance and multiply using the ORIGINAL pre-store value of A[0]!
+   {
+      SimdAirBuilder b;
+      const uint32_t pf16 = b.add_ptr_type(b.t_f16, 1), pf32 = b.add_ptr_type(b.t_f32, 1);
+      const uint32_t mf16 = b.matrix_type(SimdElem::F16), mf32 = b.matrix_type(SimdElem::F32);
+      const uint32_t fn_load = b.declare_fn("air.simdgroup_matrix_8x8_load.f16", mf16, {pf16, b.t_v2i32, b.t_i64, b.t_i1});
+      const uint32_t fn_mac = b.declare_fn("air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32",
+                                           mf32, {mf16, mf16, mf32});
+      const uint32_t fn_store = b.declare_fn("air.simdgroup_matrix_8x8_store.f32", b.t_void, {mf32, pf32, b.t_v2i32, b.t_i64, b.t_i1});
+      const uint32_t c_orig = b.add_const_vec2_i32(0, 0), c_s8 = b.add_const_int(b.t_i64, 8), c_f = b.add_const_int(b.t_i1, 0);
+      const uint32_t c_z = b.add_const_null(mf32);
+      const uint32_t c_poison_h = b.add_const_float(b.t_f16, simd_encode(SimdElem::F16, 999.0));
+
+      b.begin_kernel("wmma_hazard_store_invalidation",
+                     {{pf16, gm::air::AirArgKind::Buffer, 0, 3, 1, "half", "a"},
+                      {pf16, gm::air::AirArgKind::Buffer, 1, 1, 1, "half", "b"},
+                      {pf32, gm::air::AirArgKind::Buffer, 2, 2, 1, "float", "d"}},
+                     32, 1, 1);
+      const uint32_t ma = b.emit_call(fn_load, {b.arg_vid(0), c_orig, c_s8, c_f});
+      const uint32_t mb = b.emit_call(fn_load, {b.arg_vid(1), c_orig, c_s8, c_f});
+      // Clobber A[0] in device memory AFTER ma was loaded!
+      gm::air::AirInst clobber{gm::air::InstKind::Store};
+      clobber.type_id = b.t_void; clobber.alignment = 2; clobber.operands = {b.arg_vid(0), c_poison_h};
+      b.emit_inst(clobber, false);
+      const uint32_t md = b.emit_call(fn_mac, {ma, mb, c_z});
+      b.emit_call(fn_store, {md, b.arg_vid(2), c_orig, c_s8, c_f});
+      b.finish_kernel();
+
+      gm_test::HostMemory mem;
+      std::vector<uint8_t> ba(64 * 2), bb(64 * 2), bd(64 * 4, 0);
+      double A[8][8], B[8][8];
+      for (int r = 0; r < 8; ++r)
+         for (int c = 0; c < 8; ++c) {
+            A[r][c] = ((r * 3 + c * 5 + 1) % 7) - 3;
+            B[r][c] = ((r * 5 + c * 2 + 1) % 7) - 3;
+            uint16_t ha = static_cast<uint16_t>(simd_encode(SimdElem::F16, A[r][c]));
+            uint16_t hb = static_cast<uint16_t>(simd_encode(SimdElem::F16, B[r][c]));
+            std::memcpy(&ba[(r * 8 + c) * 2], &ha, 2);
+            std::memcpy(&bb[(r * 8 + c) * 2], &hb, 2);
+         }
+      mem.add(kVA_A, ba.data(), ba.size());
+      mem.add(kVA_B, bb.data(), bb.size());
+      mem.add(kVA_D, bd.data(), bd.size());
+      auto res = run_zero_lds_case(b.mod, b.mod.entries[0], 32, &mem, {kVA_A, kVA_B, kVA_D}, false);
+      CHECK(check_compiled_zero_lds("wmma_hazard_store_invalidation", res, "v_wmma_f32_16x16x16_f16"),
+            "wmma_hazard_store_invalidation compile");
+      bool exact = true;
+      for (int r = 0; r < 8 && exact; ++r)
+         for (int c = 0; c < 8 && exact; ++c) {
+            double exp = 0.0;
+            for (int k = 0; k < 8; ++k) exp += A[r][k] * B[k][c];
+            float got = 0.0f;
+            std::memcpy(&got, mem.at(kVA_D + (r * 8 + c) * 4, 4), 4);
+            if (static_cast<double>(got) != exp) {
+               std::fprintf(stderr, "FAIL [hazard]: D[%d][%d] got=%g exp=%g (stale direct load read clobbered memory!)\n",
+                            r, c, got, exp);
+               exact = false;
+            }
+         }
+      CHECK(exact, "wmma_hazard_store_invalidation math");
+      std::printf("  [PASS] %-24s lds=0 provenance safely invalidated by store\n", "wmma_hazard_store");
+      ++g_pass;
+   }
+}
+
 } // namespace
 
 int
@@ -1226,6 +2163,8 @@ main(int argc, char **argv)
 
    std::printf("=== Tensor views and matmul2d, host reference ===\n");
    test_tensor_ops(g_pass, g_fail);
+
+   test_zero_lds_simd_matrix_wmma();
 
    std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
    return (g_fail == 0) ? 0 : 1;

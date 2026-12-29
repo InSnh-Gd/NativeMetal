@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors
 //
-// 8x8 simdgroup matrices (simdgroup_float8x8, simdgroup_half8x8, simdgroup_bfloat8x8).
+// 8x8 simdgroup matrices (simdgroup_float8x8, simdgroup_half8x8, simdgroup_bfloat8x8, int8/uint8).
 //
 // In AIR a matrix is a <64 x T> of which each of the 32 threads owns elements 0 and 1: two neighbours of
 // one row, at the position matrix_position() returns. This is the layout Apple's own kernels rely on when
 // they fill matrices through thread_elements(). A value is held in one of two forms:
 //   cmat_lane  this thread's two elements, as a vec2
-//   cmat_var   a product of the hardware's 16x16x16 instruction, padded, so that a chain of products
-//              accumulates without moving data between threads
+//   cmat_var   a 16x16 GFX12 Wave32 cooperative matrix with the 8x8 tile in rows/cols 0..7 and zeros
+//              outside, kept purely in VGPRs so chains of products accumulate without LDS or barriers
 //
-// The hardware multiplies equal 16-bit or 8-bit inputs only. Every other product runs as FP32 or INT32
-// arithmetic and moves its inputs between threads with lane permutes, without threadgroup memory.
+// GFX12 Wave32 16x16 nir_cmat VGPR layout (ac_nir_lower_cooperative_matrix):
+//   - USE_A:            lane L in 0..31, elem i in 0..7 => row = L & 15, col = (L >> 4) * 8 + i
+//   - USE_B / USE_ACC:  lane L in 0..31, elem i in 0..7 => row = (L >> 4) * 8 + i, col = L & 15
+// Therefore the top-left 8x8 submatrix lives exclusively in lanes 0..7 (elems 0..7), and lanes 8..31 are 0.
+//
+// Materialization and readback use direct VGPR loads when load provenance proves it safe (and zero-LDS
+// register-only lane permutes otherwise), eliminating per-wave LDS staging and subgroup barriers so
+// hardware WMMA works for all compute workgroup sizes (including 512/1024 threads and variable sizes).
 #include "gm_air_to_nir_internal.h"
 
 namespace gm::air {
@@ -19,9 +25,6 @@ namespace gm::air {
 namespace detail {
 
 namespace {
-
-constexpr uint32_t kStagingBytes = 1024; // a 16x16 matrix of 32-bit elements, per simdgroup
-constexpr uint32_t kStagingThreads = 256;
 
 unsigned elem_bytes(enum glsl_base_type e) {
     switch (e) {
@@ -35,9 +38,8 @@ unsigned elem_bytes(enum glsl_base_type e) {
 
 bool is_byte(enum glsl_base_type e) { return e == GLSL_TYPE_INT8 || e == GLSL_TYPE_UINT8; }
 
-void simdgroup_barrier(nir_builder &b) {
-    nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
-                .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+bool elem_storage_matches(enum glsl_base_type a, enum glsl_base_type b) {
+    return a == b || (is_byte(a) && is_byte(b));
 }
 
 void matrix_position(nir_builder &b, nir_def *&row, nir_def *&col) {
@@ -72,6 +74,19 @@ nir_def *permute(nir_builder &b, nir_def *word, unsigned keep, unsigned base) {
                                    nir_imm_int(&b, static_cast<int>(select[1])));
 }
 
+// General 16-lane intra-half permute (single v_permlane16_b32 on GFX12).
+nir_def *lane_permute(nir_builder &b, nir_def *word, const uint8_t sel[16]) {
+    uint32_t select[2] = {0, 0};
+    for (unsigned i = 0; i < 16; ++i) select[i / 8] |= uint32_t(sel[i] & 15u) << ((i % 8) * 4);
+    return nir_lane_permute_16_amd(&b, word, nir_imm_int(&b, static_cast<int>(select[0])),
+                                   nir_imm_int(&b, static_cast<int>(select[1])));
+}
+
+// Lane XOR swizzle within wave32 (single DPP/v_permlanex16_b32 on GFX12 for xor_mask < 32).
+nir_def *swap_lanes(nir_builder &b, nir_def *word, unsigned xor_mask) {
+    return nir_masked_swizzle_amd(&b, word, .swizzle_mask = 0x1fu | (xor_mask << 10), .fetch_inactive = 1);
+}
+
 nir_def *widen(nir_builder &b, nir_def *pair, enum glsl_base_type e, bool is_signed) {
     switch (e) {
         case GLSL_TYPE_FLOAT16: return nir_f2f32(&b, pair);
@@ -80,6 +95,538 @@ nir_def *widen(nir_builder &b, nir_def *pair, enum glsl_base_type e, bool is_sig
         case GLSL_TYPE_UINT8: return is_signed ? nir_i2i32(&b, pair) : nir_u2u32(&b, pair);
         default: return pair;
     }
+}
+
+// Conservative power-of-2 divisibility proof (capped at 16) for shared-memory alignment.
+uint32_t proven_pow2_align(nir_def *d, int depth = 0) {
+    if (!d || depth > 8) return 1u;
+    uint64_t c = 0;
+    if (eval_const_u64(d, c)) {
+        if (c == 0) return 16u;
+        const uint64_t lsb = c & (~c + 1u);
+        return lsb >= 16u ? 16u : static_cast<uint32_t>(lsb);
+    }
+    nir_instr *ins = nir_def_instr(d);
+    if (!ins || ins->type != nir_instr_type_alu) return 1u;
+    const auto *alu = nir_instr_as_alu(ins);
+    switch (alu->op) {
+        case nir_op_mov:
+        case nir_op_u2u32:
+        case nir_op_i2i32:
+            return proven_pow2_align(alu->src[0].src.ssa, depth + 1);
+        case nir_op_ishl: {
+            uint64_t sh = 0;
+            if (eval_const_u64(alu->src[1].src.ssa, sh))
+                return sh >= 4u ? 16u : (1u << static_cast<uint32_t>(sh));
+            return proven_pow2_align(alu->src[0].src.ssa, depth + 1);
+        }
+        case nir_op_imul: {
+            const uint32_t a = proven_pow2_align(alu->src[0].src.ssa, depth + 1);
+            const uint32_t b = proven_pow2_align(alu->src[1].src.ssa, depth + 1);
+            const uint32_t prod = a * b;
+            return prod >= 16u ? 16u : prod;
+        }
+        case nir_op_iadd:
+        case nir_op_isub:
+            return std::min(proven_pow2_align(alu->src[0].src.ssa, depth + 1),
+                            proven_pow2_align(alu->src[1].src.ssa, depth + 1));
+        case nir_op_iand: {
+            uint64_t mask = 0;
+            if (eval_const_u64(alu->src[1].src.ssa, mask) && mask != 0) {
+                const uint64_t lsb = mask & (~mask + 1u);
+                if (lsb >= 16u) return 16u;
+                return std::max(static_cast<uint32_t>(lsb),
+                                proven_pow2_align(alu->src[0].src.ssa, depth + 1));
+            }
+            return 1u;
+        }
+        default:
+            return 1u;
+    }
+}
+
+// File-local load provenance and per-block cmat materialization cache, automatically reset per shader.
+struct SimdLoadProv {
+    nir_block *block = nullptr;
+    nir_instr *last_instr = nullptr;
+    bool shared = false;
+    bool has_bounds = false;
+    PointerRef ptr{};
+    nir_def *base = nullptr;        // 64-bit VA (global) or 32-bit byte offset (shared)
+    uint32_t base_align = 1u;       // proven byte alignment of base
+    nir_def *origin_x = nullptr;    // 32-bit col origin
+    nir_def *origin_y = nullptr;    // 32-bit row origin
+    nir_def *col_stride = nullptr;  // 32-bit col stride (elements)
+    nir_def *row_stride = nullptr;  // 32-bit row stride (elements)
+    uint64_t bounds_x = 0;
+    uint64_t bounds_y = 0;
+    enum glsl_base_type elem = GLSL_TYPE_FLOAT;
+    unsigned bits = 0;
+};
+
+struct CmatCacheKey {
+    const nir_def *lane = nullptr;
+    enum glsl_base_type elem = GLSL_TYPE_FLOAT;
+    enum glsl_cmat_use use = GLSL_CMAT_USE_A;
+    bool operator==(const CmatCacheKey &o) const {
+        return lane == o.lane && elem == o.elem && use == o.use;
+    }
+};
+
+struct CmatCacheHash {
+    size_t operator()(const CmatCacheKey &k) const {
+        size_t h = std::hash<const void *>{}(k.lane);
+        h ^= static_cast<size_t>(k.elem) * 2654435761u + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.use) * 40503u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedCmat {
+    nir_block *block = nullptr;
+    nir_instr *def_instr = nullptr;
+    nir_variable *var = nullptr;
+};
+
+struct SimdShaderState {
+    const nir_shader *shader = nullptr;
+    const nir_function_impl *impl = nullptr;
+    std::unordered_map<const nir_def *, SimdLoadProv> loads;
+    std::unordered_map<CmatCacheKey, CachedCmat, CmatCacheHash> cmat_cache;
+
+    void bind(const nir_builder &b) {
+        if (shader != b.shader || impl != b.impl) {
+            shader = b.shader;
+            impl = b.impl;
+            loads.clear();
+            cmat_cache.clear();
+        }
+    }
+};
+
+thread_local SimdShaderState g_simd_state;
+
+// Conservative check that an instruction cannot write memory, synchronize, or trap.
+bool instr_is_memory_read_only(const nir_instr *ins) {
+    switch (ins->type) {
+        case nir_instr_type_alu:
+        case nir_instr_type_load_const:
+        case nir_instr_type_undef:
+        case nir_instr_type_deref:
+        case nir_instr_type_phi:
+            return true;
+        case nir_instr_type_intrinsic: {
+            const auto *intr = nir_instr_as_intrinsic(ins);
+            switch (intr->intrinsic) {
+                case nir_intrinsic_load_global:
+                case nir_intrinsic_load_shared:
+                case nir_intrinsic_load_ubo:
+                case nir_intrinsic_load_ssbo:
+                case nir_intrinsic_load_deref:
+                case nir_intrinsic_vulkan_resource_index:
+                case nir_intrinsic_load_vulkan_descriptor:
+                case nir_intrinsic_load_subgroup_invocation:
+                case nir_intrinsic_load_subgroup_id:
+                case nir_intrinsic_load_subgroup_size:
+                case nir_intrinsic_load_num_subgroups:
+                case nir_intrinsic_load_local_invocation_id:
+                case nir_intrinsic_load_local_invocation_index:
+                case nir_intrinsic_load_workgroup_id:
+                case nir_intrinsic_load_global_invocation_id:
+                case nir_intrinsic_load_workgroup_size:
+                case nir_intrinsic_lane_permute_16_amd:
+                case nir_intrinsic_masked_swizzle_amd:
+                case nir_intrinsic_shuffle:
+                case nir_intrinsic_cmat_construct:
+                case nir_intrinsic_cmat_insert:
+                case nir_intrinsic_cmat_extract:
+                case nir_intrinsic_cmat_copy:
+                case nir_intrinsic_cmat_muladd:
+                case nir_intrinsic_cmat_load:
+                    return true;
+                case nir_intrinsic_store_deref: {
+                    const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                    return d && d->modes == nir_var_function_temp;
+                }
+                default:
+                    return false;
+            }
+        }
+        default:
+            return false;
+    }
+}
+
+// Checks that a structured nir_if contains only single-block, jump-free (and optionally read-only) ops.
+bool if_node_is_transparent(const nir_if *nif, bool require_read_only) {
+    auto check_list = [&](const struct exec_list *list) -> bool {
+        foreach_list_typed (nir_cf_node, node, node, list) {
+            if (node->type != nir_cf_node_block) return false;
+            nir_block *blk = nir_cf_node_as_block(node);
+            nir_foreach_instr (ins, blk) {
+                if (ins->type == nir_instr_type_jump) return false;
+                if (require_read_only && !instr_is_memory_read_only(ins)) return false;
+            }
+        }
+        return true;
+    };
+    return check_list(&nif->then_list) && check_list(&nif->else_list);
+}
+
+// Verifies that `target` was emitted earlier in the same structured CF list (crossing only
+// jump-free read-only structured nir_if diamonds such as our own lane < 8 direct-load guards)
+// with no intervening store, atomic, barrier, or loop between `target` and `b.cursor`.
+bool instr_precedes_cleanly(const nir_builder &b, const nir_block *block, const nir_instr *target,
+                            bool require_read_only) {
+    if (!block || !target) return false;
+    nir_block *cur_blk = nir_cursor_current_block(b.cursor);
+    if (!cur_blk) return false;
+
+    const nir_instr *cur = nullptr;
+    if (b.cursor.option == nir_cursor_after_block) {
+        cur = nir_block_last_instr(cur_blk);
+    } else if (b.cursor.option == nir_cursor_after_instr) {
+        cur = b.cursor.instr;
+    } else if (b.cursor.option == nir_cursor_before_instr) {
+        cur = nir_instr_prev(b.cursor.instr);
+    } else {
+        return false;
+    }
+
+    unsigned budget = 512u;
+    while (cur_blk && budget) {
+        while (cur && budget--) {
+            if (cur == target) return cur_blk == block;
+            if (require_read_only && !instr_is_memory_read_only(cur)) return false;
+            cur = nir_instr_prev(const_cast<nir_instr *>(cur));
+        }
+        if (cur_blk == block) return false;
+        nir_cf_node *prev = nir_cf_node_prev(&cur_blk->cf_node);
+        if (!prev || prev->type != nir_cf_node_if) return false;
+        if (!if_node_is_transparent(nir_cf_node_as_if(prev), require_read_only)) return false;
+        nir_cf_node *before_if = nir_cf_node_prev(prev);
+        if (!before_if || before_if->type != nir_cf_node_block) return false;
+        cur_blk = nir_cf_node_as_block(before_if);
+        cur = nir_block_last_instr(cur_blk);
+    }
+    return false;
+}
+
+// Check if `a` and `b` represent the same value or constant offset difference `b - a == delta`.
+bool is_const_offset_from(nir_def *base, nir_def *cand, int64_t delta) {
+    if (!base || !cand) return false;
+    if (delta == 0 && base == cand) return true;
+    uint64_t cb = 0, cc = 0;
+    if (eval_const_u64(base, cb) && eval_const_u64(cand, cc))
+        return static_cast<int64_t>(cc) - static_cast<int64_t>(cb) == delta;
+    nir_instr *ins = nir_def_instr(cand);
+    if (ins && ins->type == nir_instr_type_alu) {
+        const auto *alu = nir_instr_as_alu(ins);
+        if (alu->op == nir_op_iadd) {
+            uint64_t imm = 0;
+            if (alu->src[0].src.ssa == base && eval_const_u64(alu->src[1].src.ssa, imm) &&
+                static_cast<int64_t>(imm) == delta)
+                return true;
+            if (alu->src[1].src.ssa == base && eval_const_u64(alu->src[0].src.ssa, imm) &&
+                static_cast<int64_t>(imm) == delta)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool same_load_base(const SimdLoadProv &a, const SimdLoadProv &b) {
+    if (a.shared != b.shared) return false;
+    if (a.base == b.base) return true;
+    if (!ptr_same_storage_base(a.ptr, b.ptr)) return false;
+    if (a.ptr.kind == PtrKind::GlobalAddr && a.ptr.global_va != b.ptr.global_va) return false;
+    if (!a.ptr.byte_offset && !b.ptr.byte_offset) return true;
+    return is_const_offset_from(a.ptr.byte_offset, b.ptr.byte_offset, 0);
+}
+
+// Checks whether a 2x2 grid of adjacent 8x8 loads ((+0,+0), (+8,+0), (+0,+8), (+8,+8)) from the same
+// base and strides was emitted in the current block with no intervening writes/barriers, proving
+// the full 16x16 region starting at `prov`'s origin is in-bounds in memory.
+bool has_2x2_sibling_quadrants(const nir_builder &b, const SimdLoadProv &prov) {
+    bool found[3] = {false, false, false}; // (+8,0), (0,+8), (+8,+8)
+    for (const auto &kv : g_simd_state.loads) {
+        const SimdLoadProv &o = kv.second;
+        if (o.block != prov.block || !same_load_base(prov, o) ||
+            o.bits != prov.bits || !elem_storage_matches(o.elem, prov.elem))
+            continue;
+        if (!is_const_offset_from(prov.col_stride, o.col_stride, 0) ||
+            !is_const_offset_from(prov.row_stride, o.row_stride, 0))
+            continue;
+        if (!instr_precedes_cleanly(b, o.block, o.last_instr, true)) continue;
+        if (is_const_offset_from(prov.origin_x, o.origin_x, 8) &&
+            is_const_offset_from(prov.origin_y, o.origin_y, 0))
+            found[0] = true;
+        else if (is_const_offset_from(prov.origin_x, o.origin_x, 0) &&
+                 is_const_offset_from(prov.origin_y, o.origin_y, 8))
+            found[1] = true;
+        else if (is_const_offset_from(prov.origin_x, o.origin_x, 8) &&
+                 is_const_offset_from(prov.origin_y, o.origin_y, 8))
+            found[2] = true;
+    }
+    return found[0] && found[1] && found[2];
+}
+
+// Materializes a 16x16 nir_cmat from an 8-element per-lane array (only lanes 0..7 carry 8x8 data).
+void store_cmat_elems(nir_builder &b, nir_def *matrix, nir_def *const elems[8], unsigned bits) {
+    nir_cmat_construct(&b, matrix, nir_imm_zero(&b, 1, bits));
+    for (unsigned i = 0; i < 8; ++i)
+        nir_cmat_insert(&b, matrix, elems[i], matrix, nir_imm_int(&b, static_cast<int>(i)));
+}
+
+// Pure register-only readback from GFX12 Wave32 16x16 USE_ACCUMULATOR nir_cmat to 8x8 cmat_lane (vec2).
+// In USE_ACCUMULATOR: lane c in 0..7, extract(r) = D[r][c] for r in 0..7.
+// In cmat_lane: lane L in 0..31 holds (D[row(L)][col(L)], D[row(L)][col(L)+1]), where
+//   row(L) = 4*(L>>4) + ((L>>1)&3), col(L) = ((L&8)>>1) | ((L&1)<<1).
+nir_def *readback_cmat_to_lane(nir_builder &b, nir_variable *var, enum glsl_base_type elem) {
+    const unsigned bits = elem_bytes(elem) * 8u;
+    nir_def *matrix = &nir_build_deref_var(&b, var)->def;
+    nir_def *e[8];
+    for (unsigned i = 0; i < 8; ++i) {
+        e[i] = nir_cmat_extract(&b, bits, matrix, nir_imm_int(&b, static_cast<int>(i)));
+        if (bits == 8) e[i] = nir_u2u16(&b, e[i]);
+    }
+    nir_def *lane = nir_load_subgroup_invocation(&b);
+    nir_def *lower16 = nir_ult_imm(&b, lane, 16);
+    nir_def *lower8 = nir_ult_imm(&b, nir_iand_imm(&b, lane, 15), 8);
+
+    if (bits <= 16) {
+        // Pack row pairs (0,1), (2,3), (4,5), (6,7) into 32-bit VGPRs: 5 cross-lane ops total.
+        nir_def *p01_lo = nir_pack_32_2x16(&b, nir_vec2(&b, e[0], e[1]));
+        nir_def *p23_lo = nir_pack_32_2x16(&b, nir_vec2(&b, e[2], e[3]));
+        nir_def *p01_hi = nir_pack_32_2x16(&b, nir_vec2(&b, e[4], e[5]));
+        nir_def *p23_hi = nir_pack_32_2x16(&b, nir_vec2(&b, e[6], e[7]));
+
+        nir_def *lo = nir_bcsel(&b, lower8, p01_lo, swap_lanes(b, p23_lo, 8));
+        nir_def *hi = nir_bcsel(&b, lower8, p01_hi, swap_lanes(b, p23_hi, 8));
+        nir_def *all = nir_bcsel(&b, lower16, lo, swap_lanes(b, hi, 16));
+
+        uint8_t sel_even[16], sel_odd[16];
+        for (unsigned j = 0; j < 16; ++j) {
+            const uint8_t bank = (j & 4u) ? 8u : 0u;
+            const uint8_t col = static_cast<uint8_t>(((j & 8u) >> 1) | ((j & 1u) << 1));
+            sel_even[j] = bank | col;
+            sel_odd[j] = bank | col | 1u;
+        }
+        nir_def *u0 = nir_unpack_32_2x16(&b, lane_permute(b, all, sel_even));
+        nir_def *u1 = nir_unpack_32_2x16(&b, lane_permute(b, all, sel_odd));
+        nir_def *odd_row = nir_ine_imm(&b, nir_iand_imm(&b, lane, 2), 0);
+        nir_def *out0 = nir_bcsel(&b, odd_row, nir_channel(&b, u0, 1), nir_channel(&b, u0, 0));
+        nir_def *out1 = nir_bcsel(&b, odd_row, nir_channel(&b, u1, 1), nir_channel(&b, u1, 0));
+        nir_def *res = nir_vec2(&b, out0, out1);
+        return bits == 8 ? nir_u2u8(&b, res) : res;
+    }
+
+    // 32-bit accumulator (f32 / i32): pack rows (0,1) and (2,3) into lanes (0..7, 8..15),
+    // and rows (4,5) and (6,7) into lanes (16..23, 24..31): 10 cross-lane ops total.
+    nir_def *r01_lo = nir_bcsel(&b, lower8, e[0], swap_lanes(b, e[1], 8));
+    nir_def *r23_lo = nir_bcsel(&b, lower8, e[2], swap_lanes(b, e[3], 8));
+    nir_def *r01_hi = nir_bcsel(&b, lower8, e[4], swap_lanes(b, e[5], 8));
+    nir_def *r23_hi = nir_bcsel(&b, lower8, e[6], swap_lanes(b, e[7], 8));
+
+    nir_def *r01 = nir_bcsel(&b, lower16, r01_lo, swap_lanes(b, r01_hi, 16));
+    nir_def *r23 = nir_bcsel(&b, lower16, r23_lo, swap_lanes(b, r23_hi, 16));
+
+    uint8_t sel_even[16], sel_odd[16];
+    for (unsigned j = 0; j < 16; ++j) {
+        const uint8_t bank = (j & 2u) ? 8u : 0u;
+        const uint8_t col = static_cast<uint8_t>(((j & 8u) >> 1) | ((j & 1u) << 1));
+        sel_even[j] = bank | col;
+        sel_odd[j] = bank | col | 1u;
+    }
+    nir_def *v0_01 = lane_permute(b, r01, sel_even);
+    nir_def *v1_01 = lane_permute(b, r01, sel_odd);
+    nir_def *v0_23 = lane_permute(b, r23, sel_even);
+    nir_def *v1_23 = lane_permute(b, r23, sel_odd);
+    nir_def *row_hi2 = nir_ine_imm(&b, nir_iand_imm(&b, lane, 4), 0);
+    nir_def *out0 = nir_bcsel(&b, row_hi2, v0_23, v0_01);
+    nir_def *out1 = nir_bcsel(&b, row_hi2, v1_23, v1_01);
+    return nir_vec2(&b, out0, out1);
+}
+
+// Pure register-only materialization from 8x8 cmat_lane (vec2) into GFX12 Wave32 16x16 nir_cmat.
+void materialize_lane_to_cmat(nir_builder &b, nir_def *lane_val, nir_def *matrix,
+                              enum glsl_cmat_use use, unsigned bits) {
+    nir_def *words[2];
+    const unsigned count = to_words(b, lane_val, words);
+    nir_def *lane = nir_load_subgroup_invocation(&b);
+    nir_def *in8 = nir_ult_imm(&b, lane, 8);
+    nir_def *zero = nir_imm_zero(&b, 1, bits);
+    nir_def *elems[8];
+
+    if (use == GLSL_CMAT_USE_A) {
+        // USE_A: lane L in 0..7 holds A[row=L][col=0..7].
+        // Pair p in 0..3 (cols 2p, 2p+1) lives in a single cmat_lane source lane:
+        //   src_lane(L, p) = 16*(L>>2) + 8*(p>>1) + 2*(L&3) + (p&1).
+        // Lanes 0..3 read lower half; lanes 20..23 read upper half then swap_lanes(16) into 4..7.
+        nir_def *in4 = nir_ult_imm(&b, lane, 4);
+        nir_def *zero32 = nir_imm_int(&b, 0);
+        for (unsigned p = 0; p < 4; ++p) {
+            uint8_t sel[16];
+            for (unsigned j = 0; j < 16; ++j)
+                sel[j] = static_cast<uint8_t>(((p & 2u) << 2) | ((j & 3u) << 1) | (p & 1u));
+            nir_def *moved[2];
+            for (unsigned w = 0; w < count; ++w) {
+                nir_def *tmp = lane_permute(b, words[w], sel);
+                nir_def *tmp_hi = swap_lanes(b, tmp, 16);
+                moved[w] = nir_bcsel(&b, in8, nir_bcsel(&b, in4, tmp, tmp_hi), zero32);
+            }
+            nir_def *pair = from_words(b, moved, bits);
+            elems[2 * p + 0] = nir_channel(&b, pair, 0);
+            elems[2 * p + 1] = nir_channel(&b, pair, 1);
+        }
+    } else {
+        // USE_B / USE_ACCUMULATOR: lane L in 0..7 holds M[row=i][col=L] for i in 0..7.
+        // In cmat_lane: M[i][L] lives in source lane:
+        //   src_lane(i, L) = 16*(i>>2) + 8*(L>>2) + 2*(i&3) + ((L>>1)&1), element (L & 1).
+        nir_def *hi_words[2];
+        for (unsigned w = 0; w < count; ++w) hi_words[w] = swap_lanes(b, words[w], 16);
+        nir_def *odd_col = nir_ine_imm(&b, nir_iand_imm(&b, lane, 1), 0);
+        for (unsigned r_half = 0; r_half < 4; ++r_half) {
+            uint8_t sel[16];
+            for (unsigned j = 0; j < 16; ++j)
+                sel[j] = static_cast<uint8_t>(((j & 4u) << 1) | (r_half << 1) | ((j >> 1) & 1u));
+            for (unsigned half = 0; half < 2; ++half) {
+                nir_def *const *src_w = half == 0 ? words : hi_words;
+                nir_def *val = nullptr;
+                if (count == 1) {
+                    nir_def *p = lane_permute(b, src_w[0], sel);
+                    nir_def *pair = from_words(b, &p, bits);
+                    val = nir_bcsel(&b, odd_col, nir_channel(&b, pair, 1), nir_channel(&b, pair, 0));
+                } else {
+                    nir_def *p0 = lane_permute(b, src_w[0], sel);
+                    nir_def *p1 = lane_permute(b, src_w[1], sel);
+                    val = nir_bcsel(&b, odd_col, p1, p0);
+                }
+                elems[4 * half + r_half] = nir_bcsel(&b, in8, val, zero);
+            }
+        }
+    }
+    store_cmat_elems(b, matrix, elems, bits);
+}
+
+// Try direct-to-WMMA VGPR load (or hardware transposed nir_cmat_load) from proven-safe load provenance.
+bool try_materialize_direct_load(nir_builder &b, const SimdLoadProv &prov, nir_def *matrix,
+                                 enum glsl_base_type elem, enum glsl_cmat_use use) {
+    const unsigned bytes = elem_bytes(elem);
+    const unsigned bits = bytes * 8u;
+    if (prov.bits != bits || !elem_storage_matches(prov.elem, elem)) return false;
+    if (!instr_precedes_cleanly(b, prov.block, prov.last_instr, true)) return false;
+
+    uint64_t cs = 0, rs = 0;
+    const bool col_unit = eval_const_u64(prov.col_stride, cs) && cs == 1u;
+    const bool row_unit = eval_const_u64(prov.row_stride, rs) && rs == 1u;
+
+    // Path 1: Contiguous-axis direct VGPR load (100% bounds-safe for any 8x8 buffer, zero permutes).
+    // - USE_A with col_stride == 1 (row-major A): lane L in 0..7 loads A[oy+L][ox..ox+7]
+    // - USE_B / USE_ACC with row_stride == 1 (transposed B/C): lane L in 0..7 loads M[oy..oy+7][ox+L]
+    const bool contiguous_a = use == GLSL_CMAT_USE_A && col_unit;
+    const bool contiguous_bc = use != GLSL_CMAT_USE_A && row_unit;
+    if (contiguous_a || contiguous_bc) {
+        nir_def *lane = nir_load_subgroup_invocation(&b);
+        nir_def *in8 = nir_ult_imm(&b, lane, 8);
+        nir_def *major_idx = contiguous_a ? nir_iadd(&b, prov.origin_y, lane)
+                                          : nir_iadd(&b, prov.origin_x, lane);
+        nir_def *major_stride = contiguous_a ? prov.row_stride : prov.col_stride;
+        nir_def *minor_origin = contiguous_a ? prov.origin_x : prov.origin_y;
+        nir_def *elem_off = nir_iadd(&b, nir_imul(&b, major_idx, major_stride), minor_origin);
+        nir_def *byte_off = nir_imul_imm(&b, elem_off, bytes);
+
+        unsigned shared_align = bytes;
+        if (prov.shared) {
+            const uint32_t major_step = std::min(16u, proven_pow2_align(major_stride) * bytes);
+            const uint32_t minor_al = std::min(16u, proven_pow2_align(minor_origin) * bytes);
+            shared_align = std::max(bytes, std::min({16u, prov.base_align, major_step, minor_al}));
+        }
+
+        nir_if *nif = nir_push_if(&b, in8);
+        nir_def *loaded[8];
+        if (bits <= 16) {
+            nir_def *vec = nullptr;
+            if (prov.shared) {
+                nir_def *at = nir_iadd(&b, prov.base, byte_off);
+                vec = nir_load_shared(&b, 8, bits, at, .align_mul = shared_align);
+            } else {
+                // Global memory supports unaligned b128/b64 on GFX12; align_mul=4 selects vectorized
+                // global_load_b128 (16-bit) / global_load_b64 (8-bit) while keeping def.bit_size==bits.
+                nir_def *at = nir_iadd(&b, prov.base, nir_u2u64(&b, byte_off));
+                vec = nir_load_global(&b, 8, bits, at, .align_mul = 4);
+            }
+            for (unsigned i = 0; i < 8; ++i) loaded[i] = nir_channel(&b, vec, i);
+        } else {
+            // 32-bit transposed accumulator: two 4x32-bit contiguous loads (2x128-bit).
+            for (unsigned h = 0; h < 2; ++h) {
+                nir_def *off = h == 0 ? byte_off : nir_iadd_imm(&b, byte_off, 16);
+                nir_def *v4 = nullptr;
+                if (prov.shared) {
+                    v4 = nir_load_shared(&b, 4, 32, nir_iadd(&b, prov.base, off), .align_mul = shared_align);
+                } else {
+                    v4 = nir_load_global(&b, 4, 32, nir_iadd(&b, prov.base, nir_u2u64(&b, off)), .align_mul = 4);
+                }
+                for (unsigned c = 0; c < 4; ++c) loaded[h * 4 + c] = nir_channel(&b, v4, c);
+            }
+        }
+        nir_def *loaded_vec = nir_vec(&b, loaded, 8);
+        nir_push_else(&b, nif);
+        nir_def *zero_vec = nir_imm_zero(&b, 8, bits);
+        nir_pop_if(&b, nif);
+
+        nir_def *vals = nir_if_phi(&b, loaded_vec, zero_vec);
+        nir_def *elems[8];
+        for (unsigned i = 0; i < 8; ++i) elems[i] = nir_channel(&b, vals, i);
+        store_cmat_elems(b, matrix, elems, bits);
+        return true;
+    }
+
+    // Path 2: Hardware transposed nir_cmat_load (global_load_tr_b128 / global_load_tr_b64 on GFX12)
+    // when 16x16 memory safety and 8-byte alignment are statically proven (explicit bounds >= origin+16
+    // or 2x2 sibling 8x8 loads in the same block). Outer quadrants are masked to 0 for 8x8 semantics.
+    const bool tr_b = use == GLSL_CMAT_USE_B && col_unit;
+    const bool tr_a = use == GLSL_CMAT_USE_A && row_unit;
+    if (!prov.shared && bits < 32 && (tr_b || tr_a)) {
+        nir_def *stride_def = tr_b ? prov.row_stride : prov.col_stride;
+        uint64_t stride_val = 0;
+        if (!eval_const_u64(stride_def, stride_val) || stride_val < 16u || (stride_val * bytes) % 8u != 0u)
+            return false;
+
+        uint64_t ox = 0, oy = 0;
+        const bool const_orig = eval_const_u64(prov.origin_x, ox) && eval_const_u64(prov.origin_y, oy);
+        const bool bounds_ok = prov.has_bounds && const_orig &&
+                               ox + 16u <= prov.bounds_x && oy + 16u <= prov.bounds_y;
+        const bool quad_ok = !bounds_ok && has_2x2_sibling_quadrants(b, prov);
+        if (!bounds_ok && !quad_ok) return false;
+
+        // Require proven 8-byte alignment of the tile start address for global_load_tr_b128/b64.
+        const uint32_t ox_al = std::min(16u, proven_pow2_align(prov.origin_x) * (tr_b ? bytes : static_cast<uint32_t>(stride_val * bytes)));
+        const uint32_t oy_al = std::min(16u, proven_pow2_align(prov.origin_y) * (tr_b ? static_cast<uint32_t>(stride_val * bytes) : bytes));
+        if (std::min({prov.base_align, ox_al, oy_al}) < 8u) return false;
+
+        nir_def *elem_off = nir_iadd(&b, nir_imul(&b, prov.origin_y, prov.row_stride),
+                                     nir_imul(&b, prov.origin_x, prov.col_stride));
+        nir_def *tile_va = nir_iadd(&b, prov.base, nir_u2u64(&b, nir_imul_imm(&b, elem_off, bytes)));
+        nir_deref_instr *mem =
+            nir_build_deref_cast(&b, tile_va, nir_var_mem_global, glsl_scalar_type(elem), bytes);
+        const enum glsl_matrix_layout layout =
+            tr_b ? GLSL_MATRIX_LAYOUT_ROW_MAJOR : GLSL_MATRIX_LAYOUT_COLUMN_MAJOR;
+        nir_cmat_load(&b, matrix, &mem->def, stride_def, .matrix_layout = layout);
+
+        // Zero outer quadrants (lanes 8..31) so the 16x16 WMMA computes the exact 8x8 product.
+        nir_def *in8 = nir_ult_imm(&b, nir_load_subgroup_invocation(&b), 8);
+        nir_def *zero = nir_imm_zero(&b, 1, bits);
+        nir_def *elems[8];
+        for (unsigned i = 0; i < 8; ++i) {
+            nir_def *v = nir_cmat_extract(&b, bits, matrix, nir_imm_int(&b, static_cast<int>(i)));
+            elems[i] = nir_bcsel(&b, in8, v, zero);
+        }
+        store_cmat_elems(b, matrix, elems, bits);
+        return true;
+    }
+
+    return false;
 }
 
 } // namespace
@@ -121,11 +668,9 @@ bool AirToNirLowerer::simd_matrix_call(const AirFunction &callee, enum glsl_base
         !simd_matrix_elem(type.fields[0], a) || !simd_matrix_elem(type.fields[1], b) ||
         (type.fields.size() > 2 && !simd_matrix_elem(type.fields[2], c)))
         return true;
-    // Staging memory is reserved for this many threads; larger or unknown sizes use the other path.
     const shader_info &info = b_.shader->info;
-    const uint32_t threads = info.workgroup_size[0] * info.workgroup_size[1] * info.workgroup_size[2];
-    hardware = a == b && c == elem && info.stage == MESA_SHADER_COMPUTE && !info.workgroup_size_variable &&
-               threads && threads <= kStagingThreads &&
+    // Zero-LDS VGPR materialization removes the old 256-thread / fixed-workgroup staging cap.
+    hardware = a == b && c == elem && info.stage == MESA_SHADER_COMPUTE &&
                ((a == GLSL_TYPE_FLOAT16 && (elem == GLSL_TYPE_FLOAT || elem == GLSL_TYPE_FLOAT16)) ||
                 (a == GLSL_TYPE_BFLOAT16 && (elem == GLSL_TYPE_FLOAT || elem == GLSL_TYPE_BFLOAT16)) ||
                 (a == GLSL_TYPE_INT8 && elem == GLSL_TYPE_INT));
@@ -143,30 +688,6 @@ nir_variable *AirToNirLowerer::create_cmat_accumulator(enum glsl_base_type elem,
     return nir_local_variable_create(b_.impl, glsl_cmat_type(&desc), label);
 }
 
-// Staging memory of this simdgroup. Between uses, everything outside the 8x8 corner of a 16x16 matrix of
-// 16-bit elements is zero.
-nir_def *AirToNirLowerer::simd_matrix_staging() {
-    if (cmat8_lds_base_ == UINT32_MAX) {
-        const shader_info &info = b_.shader->info;
-        const uint32_t threads = info.workgroup_size[0] * info.workgroup_size[1] * info.workgroup_size[2];
-        cmat8_lds_base_ = (info.shared_size + 63u) & ~63u;
-        b_.shader->info.shared_size = cmat8_lds_base_ + kStagingBytes * ((threads + 31u) / 32u);
-        const nir_cursor saved = b_.cursor;
-        b_.cursor = nir_before_impl(b_.impl);
-        clear_simd_matrix_staging();
-        b_.cursor = saved;
-    }
-    return nir_iadd_imm(&b_, nir_ishl_imm(&b_, nir_load_subgroup_id(&b_), 10), static_cast<int>(cmat8_lds_base_));
-}
-
-void AirToNirLowerer::clear_simd_matrix_staging() {
-    nir_def *base = simd_matrix_staging(), *lane = nir_load_subgroup_invocation(&b_);
-    for (unsigned k = 0; k < 2; ++k)
-        nir_store_shared(&b_, nir_imm_zero(&b_, 4, 32),
-                         nir_iadd(&b_, base, nir_ishl_imm(&b_, nir_iadd_imm(&b_, lane, k * 32), 4)), .align_mul = 16);
-    simdgroup_barrier(b_);
-}
-
 nir_def *AirToNirLowerer::simd_matrix_lane(const AirVal &v) {
     if (v.cmat_lane) return v.cmat_lane;
     if (v.is_agg && v.agg.size() == 64 && v.agg[0].ssa && v.agg[1].ssa)
@@ -177,45 +698,74 @@ nir_def *AirToNirLowerer::simd_matrix_lane(const AirVal &v) {
         return nir_imm_zero(&b_, 2, v.ssa->bit_size);
     }
     if (!v.cmat_var) return nullptr;
-    const unsigned bytes = elem_bytes(v.cmat_elem);
-    nir_def *base = simd_matrix_staging(), *row, *col;
-    nir_deref_instr *memory =
-        nir_build_deref_cast(&b_, base, nir_var_mem_shared, glsl_scalar_type(v.cmat_elem), bytes);
-    nir_cmat_store(&b_, &memory->def, &nir_build_deref_var(&b_, v.cmat_var)->def, nir_imm_int(&b_, 16),
-                   .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-    simdgroup_barrier(b_);
-    matrix_position(b_, row, col);
-    nir_def *offset = nir_imul_imm(&b_, nir_iadd(&b_, nir_ishl_imm(&b_, row, 4), col), bytes);
-    nir_def *lane = nir_load_shared(&b_, 2, bytes * 8, nir_iadd(&b_, base, offset), .align_mul = 2 * bytes);
-    simdgroup_barrier(b_);
-    clear_simd_matrix_staging();
-    return lane;
+    return readback_cmat_to_lane(b_, v.cmat_var, v.cmat_elem);
 }
 
 nir_variable *AirToNirLowerer::simd_matrix_cmat(const AirVal &v, enum glsl_base_type elem, enum glsl_cmat_use use) {
-    if (v.cmat_var && use == GLSL_CMAT_USE_ACCUMULATOR) return v.cmat_var;
+    g_simd_state.bind(b_);
+    if (v.cmat_var && elem_storage_matches(v.cmat_elem, elem)) {
+        if (use == GLSL_CMAT_USE_ACCUMULATOR) return v.cmat_var;
+        if (use == GLSL_CMAT_USE_B) {
+            // GFX12 USE_B and USE_ACCUMULATOR share the identical VGPR layout; mask lanes >= 8 to 0
+            // in case the accumulator carried non-zero constant padding.
+            nir_variable *var = create_cmat_accumulator(elem, use, "simd_matrix");
+            nir_def *dst = &nir_build_deref_var(&b_, var)->def;
+            nir_def *src = &nir_build_deref_var(&b_, v.cmat_var)->def;
+            const unsigned bits = elem_bytes(elem) * 8u;
+            nir_def *in8 = nir_ult_imm(&b_, nir_load_subgroup_invocation(&b_), 8);
+            nir_def *zero = nir_imm_zero(&b_, 1, bits);
+            nir_def *elems[8];
+            for (unsigned i = 0; i < 8; ++i) {
+                nir_def *val = nir_cmat_extract(&b_, bits, src, nir_imm_int(&b_, static_cast<int>(i)));
+                elems[i] = nir_bcsel(&b_, in8, val, zero);
+            }
+            store_cmat_elems(b_, dst, elems, bits);
+            return var;
+        }
+    }
+
     nir_def *lane = simd_matrix_lane(v);
     const unsigned bytes = elem_bytes(elem);
-    if (!lane || lane->bit_size != bytes * 8) return nullptr;
+    const unsigned bits = bytes * 8u;
+    if (!lane || lane->bit_size != bits) return nullptr;
+
+    // Reuse an already-materialized read-only A/B matrix within the same basic block (e.g. 2x2 tiles).
+    const CmatCacheKey cache_key{lane, elem, use};
+    if (use != GLSL_CMAT_USE_ACCUMULATOR) {
+        if (auto it = g_simd_state.cmat_cache.find(cache_key); it != g_simd_state.cmat_cache.end()) {
+            if (instr_precedes_cleanly(b_, it->second.block, it->second.def_instr, false))
+                return it->second.var;
+        }
+    }
+
     nir_variable *var = create_cmat_accumulator(elem, use, "simd_matrix");
     nir_def *matrix = &nir_build_deref_var(&b_, var)->def;
+
     uint64_t first = 0, second = 0;
     const bool constant = eval_const_u64(lane, first, 0) && eval_const_u64(lane, second, 1);
-    if (constant && first == second && (use == GLSL_CMAT_USE_ACCUMULATOR || !first)) {
-        nir_cmat_construct(&b_, matrix, nir_imm_intN_t(&b_, first, bytes * 8));
-        return var;
+    if (constant && first == second) {
+        nir_def *val = nir_imm_intN_t(&b_, first, bits);
+        if (use == GLSL_CMAT_USE_ACCUMULATOR || !first) {
+            nir_cmat_construct(&b_, matrix, val);
+        } else {
+            nir_def *in8 = nir_ult_imm(&b_, nir_load_subgroup_invocation(&b_), 8);
+            nir_cmat_construct(&b_, matrix, nir_bcsel(&b_, in8, val, nir_imm_zero(&b_, 1, bits)));
+        }
+    } else {
+        bool materialized = false;
+        if (v.cmat_lane) {
+            if (auto it = g_simd_state.loads.find(v.cmat_lane); it != g_simd_state.loads.end())
+                materialized = try_materialize_direct_load(b_, it->second, matrix, elem, use);
+        }
+        if (!materialized)
+            materialize_lane_to_cmat(b_, lane, matrix, use, bits);
     }
-    nir_def *base = simd_matrix_staging(), *row, *col;
-    // Rows of bytes are shorter, so older 16-bit rows lie in their padding. An accumulator's is never read.
-    if (bytes == 1) clear_simd_matrix_staging();
-    matrix_position(b_, row, col);
-    nir_def *offset = nir_imul_imm(&b_, nir_iadd(&b_, nir_ishl_imm(&b_, row, 4), col), bytes);
-    nir_store_shared(&b_, lane, nir_iadd(&b_, base, offset), .align_mul = 2 * bytes);
-    simdgroup_barrier(b_);
-    nir_deref_instr *memory = nir_build_deref_cast(&b_, base, nir_var_mem_shared, glsl_scalar_type(elem), bytes);
-    nir_cmat_load(&b_, matrix, &memory->def, nir_imm_int(&b_, 16), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-    simdgroup_barrier(b_);
-    if (bytes != 2) clear_simd_matrix_staging();
+
+    if (use != GLSL_CMAT_USE_ACCUMULATOR) {
+        nir_block *blk = nir_cursor_current_block(b_.cursor);
+        nir_instr *tail = blk ? nir_block_last_instr(blk) : nullptr;
+        if (blk && tail) g_simd_state.cmat_cache[cache_key] = CachedCmat{blk, tail, var};
+    }
     return var;
 }
 
@@ -229,7 +779,7 @@ nir_def *AirToNirLowerer::simd_matrix_product(const AirVal &a, const AirVal &b, 
     nir_def *lower = nir_ult_imm(&b_, nir_load_subgroup_invocation(&b_), 16), *half[2][2];
     for (unsigned w = 0; w < count_b; ++w) {
         nir_def *own = words[1][w];
-        nir_def *other = nir_masked_swizzle_amd(&b_, own, .swizzle_mask = 0x1f | (16 << 10), .fetch_inactive = 1);
+        nir_def *other = swap_lanes(b_, own, 16);
         half[0][w] = nir_bcsel(&b_, lower, own, other);
         half[1][w] = nir_bcsel(&b_, lower, other, own);
     }
@@ -255,14 +805,21 @@ nir_def *AirToNirLowerer::simd_matrix_product(const AirVal &a, const AirVal &b, 
 //   (pointer, origin <2 x i32>, row stride, transpose)
 nir_def *AirToNirLowerer::simd_matrix_memory(const std::vector<AirVal> &args, size_t pointer, nir_def *store,
                                              unsigned bits) {
+    g_simd_state.bind(b_);
     const PointerRef &p = args[pointer].ptr;
     nir_def *row, *col, *origin, *strides[2] = {nir_imm_int(&b_, 1), nir_imm_int(&b_, 8)};
     matrix_position(b_, row, col);
     const auto operand = [&](size_t i) { return pointer + i < args.size() ? args[pointer + i].ssa : nullptr; };
     const auto channel32 = [&](nir_def *v, unsigned c) { return as_u32(nir_channel(&b_, v, c)); };
+    bool has_bounds = false;
+    uint64_t bounds_x = 0, bounds_y = 0;
     if (operand(3) && operand(3)->num_components >= 2 && operand(2) && operand(2)->num_components >= 2) {
         origin = operand(3);
         for (unsigned i = 0; i < 2; ++i) strides[i] = channel32(operand(2), i);
+        if (operand(1) && operand(1)->num_components >= 2 &&
+            eval_const_u64(operand(1), bounds_x, 0) && eval_const_u64(operand(1), bounds_y, 1)) {
+            has_bounds = true;
+        }
     } else {
         origin = operand(1);
         if (!origin || origin->num_components < 2) return nullptr;
@@ -275,8 +832,10 @@ nir_def *AirToNirLowerer::simd_matrix_memory(const std::vector<AirVal> &args, si
         }
     }
     const unsigned bytes = bits / 8;
-    nir_def *first = nir_iadd(&b_, nir_imul(&b_, nir_iadd(&b_, channel32(origin, 1), row), strides[1]),
-                              nir_imul(&b_, nir_iadd(&b_, channel32(origin, 0), col), strides[0]));
+    nir_def *origin_x = channel32(origin, 0);
+    nir_def *origin_y = channel32(origin, 1);
+    nir_def *first = nir_iadd(&b_, nir_imul(&b_, nir_iadd(&b_, origin_y, row), strides[1]),
+                              nir_imul(&b_, nir_iadd(&b_, origin_x, col), strides[0]));
     nir_def *offsets[2] = {nir_imul_imm(&b_, first, bytes),
                            nir_imul_imm(&b_, nir_iadd(&b_, first, strides[0]), bytes)};
     uint64_t column = 0;
@@ -296,11 +855,41 @@ nir_def *AirToNirLowerer::simd_matrix_memory(const std::vector<AirVal> &args, si
         else loaded[i] = nir_load_global(&b_, count, bits, at, .align_mul = align);
     }
     if (store) return store;
-    return parts == 1 ? loaded[0] : nir_vec2(&b_, loaded[0], loaded[1]);
+    nir_def *result = parts == 1 ? loaded[0] : nir_vec2(&b_, loaded[0], loaded[1]);
+
+    // Record load provenance for downstream direct-to-WMMA VGPR materialization.
+    nir_block *blk = nir_cursor_current_block(b_.cursor);
+    nir_instr *tail = blk ? nir_block_last_instr(blk) : nullptr;
+    if (blk && tail) {
+        SimdLoadProv prov{};
+        prov.block = blk;
+        prov.last_instr = tail;
+        prov.shared = shared;
+        prov.has_bounds = has_bounds;
+        prov.ptr = p;
+        prov.base = shared ? base : va;
+        if (shared) {
+            prov.base_align = proven_pow2_align(base);
+        } else {
+            // Metal device/constant buffers are 16B+ aligned; track proven offset alignment.
+            const uint32_t off_al = p.byte_offset ? proven_pow2_align(p.byte_offset) : 16u;
+            prov.base_align = p.kind == PtrKind::GlobalAddr ? 1u : off_al;
+        }
+        prov.origin_x = origin_x;
+        prov.origin_y = origin_y;
+        prov.col_stride = strides[0];
+        prov.row_stride = strides[1];
+        prov.bounds_x = bounds_x;
+        prov.bounds_y = bounds_y;
+        prov.bits = bits;
+        g_simd_state.loads[result] = prov;
+    }
+    return result;
 }
 
 bool AirToNirLowerer::lower_simd_matrix(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args,
                                         AirVal &out) {
+    g_simd_state.bind(b_);
     const std::string op = name.substr(sizeof("air.simdgroup_matrix_8x8_") - 1);
     const auto unsupported = [&] {
         return status_ == GM_AIR_OK && fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
@@ -327,6 +916,10 @@ bool AirToNirLowerer::lower_simd_matrix(const std::string &name, const AirInst &
     if (starts_with(op, "load.")) {
         if (args.size() < 3 || !args[0].is_ptr) return unsupported();
         out.cmat_lane = simd_matrix_memory(args, 0, nullptr, elem_bytes(elem) * 8);
+        if (out.cmat_lane) {
+            if (auto it = g_simd_state.loads.find(out.cmat_lane); it != g_simd_state.loads.end())
+                it->second.elem = (elem == GLSL_TYPE_INT8 && !out.cmat_is_signed) ? GLSL_TYPE_UINT8 : elem;
+        }
         return out.cmat_lane || unsupported();
     }
     if (starts_with(op, "init_")) {
@@ -365,12 +958,13 @@ bool AirToNirLowerer::lower_simd_matrix(const std::string &name, const AirInst &
                                                      : sum;
         return true;
     }
-    meta_.uses_shared_mem = true;
     info.cs.has_cooperative_matrix = true;
     nir_variable *vars[3];
     const enum glsl_cmat_use uses[3] = {GLSL_CMAT_USE_A, GLSL_CMAT_USE_B, GLSL_CMAT_USE_ACCUMULATOR};
     for (unsigned i = 0; i < 3; ++i) {
-        vars[i] = simd_matrix_cmat(in[i], in[i].cmat_elem, uses[i]);
+        enum glsl_base_type mat_elem = in[i].cmat_elem;
+        if (mat_elem == GLSL_TYPE_INT8 && !in[i].cmat_is_signed) mat_elem = GLSL_TYPE_UINT8;
+        vars[i] = simd_matrix_cmat(in[i], mat_elem, uses[i]);
         if (!vars[i]) return unsupported();
     }
     unsigned sign = 0;

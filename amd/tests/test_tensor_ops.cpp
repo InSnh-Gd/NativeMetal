@@ -149,6 +149,8 @@ struct Suite {
     gm::air::AirModule mod;
     struct radeon_info info = {};
     nir_shader_compiler_options nir_options = {};
+    uint32_t last_shared_size = 0;
+    uint32_t last_lds_size = 0;
 
     bool check(bool ok, const std::string &what) {
         ++(ok ? pass : fail);
@@ -182,6 +184,8 @@ struct Suite {
             }
             auto lowered = gm::air::lower_air_to_nir(copts, mod, entry, lopts);
             if (!check(lowered.nir != nullptr, std::string(name) + ": " + lowered.error_detail)) return false;
+            last_shared_size = lowered.nir->info.shared_size;
+            last_lds_size = 0;
             std::vector<uint8_t> table(256, 0);
             std::memcpy(table.data(), slots.data(), std::min<size_t>(slots.size(), 31) * 8);
             NirGroupEval eval(lowered.nir, mem, table, slots);
@@ -196,6 +200,7 @@ struct Suite {
             gm_aco_compute_compile_options aco;
             aco.family = info.family;
             const auto shader = gm_mesa_compile_compute_nir_gfx12(lowered.nir, &info, aco);
+            last_lds_size = shader.config.lds_size;
             return check(shader.ok, std::string(name) + ": " + shader.error) &&
                    check(!lowered.meta.requires_simdgroup_32 || shader.wave_size == 32,
                          std::string(name) + " must compile as Wave32") &&
@@ -920,6 +925,7 @@ void test_simd_matrix(Suite &s, uint32_t threads) {
                    [&](const NirGroupEval &e) { fits = !extra || extra(e); }))
             return;
         s.check(fits, what + ": wrong kind of product");
+        s.check(s.last_shared_size == 0u && s.last_lds_size == 0u, what + ": unexpected LDS staging");
         std::string wrong;
         const auto compare = [&](uint64_t va, El e, const Mat &m, const std::string &where) {
             for (size_t i = 0; i < 64 && wrong.empty(); ++i) {
@@ -935,9 +941,8 @@ void test_simd_matrix(Suite &s, uint32_t threads) {
         if (input) compare(kA, ea, *input, "input");
         s.check(wrong.empty(), what + wrong);
     };
-    const bool staged = threads <= 256;
     const auto muls = [&](size_t count) {
-        return [=](const NirGroupEval &e) { return e.matrix_muls == (staged ? count : 0); };
+        return [=](const NirGroupEval &e) { return e.matrix_muls == count; };
     };
     const Mat a = read(0, 0), b = read(1, 0), c = read(2, 0), d = read(3, 0);
     check("mul_f32", El::F32, El::F32, El::F32, El::F32, {mat_mul(a, b)}, muls(0));
