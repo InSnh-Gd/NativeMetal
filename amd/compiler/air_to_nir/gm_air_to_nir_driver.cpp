@@ -426,54 +426,39 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         }
         if (exec_list_length(&b_.shader->functions) != 1u) { log_prover("REJECT", "multi_func"); return; }
 
-        // 1. Prove exact Metal buffer slot signature (sig_a..d) with zero textures/samplers/argbufs.
-        uint32_t slot_mask = 0u;
+        // 1. Validate declared Metal bindings: allow declared-but-unused buffer args (as emitted by
+        //    MPSGraph stitched wrappers), but reject any textures, samplers, argument buffers, or dups.
+        uint32_t declared_slot_mask = 0u;
+        int8_t desc_to_metal[32];
+        for (int i = 0; i < 32; ++i) desc_to_metal[i] = -1;
         for (const auto &bind : meta_.bindings) {
             if (bind.kind == GM_AIR_BIND_STAGE_TABLE || bind.kind == GM_AIR_BIND_BUFFER_THREADGROUP) continue;
             if (bind.kind != GM_AIR_BIND_BUFFER_DEVICE && bind.kind != GM_AIR_BIND_BUFFER_CONSTANT) {
                 log_prover("REJECT", "non_buffer_binding", bind.kind, bind.metal_index);
                 return;
             }
-            if (bind.desc_set != 0u || bind.array_length != 1u || bind.metal_index >= 31u) {
+            if (bind.desc_set != 0u || bind.array_length != 1u ||
+                bind.metal_index >= 31u || bind.desc_slot >= 31u) {
                 log_prover("REJECT", "bad_binding_attr", bind.desc_set, bind.metal_index);
                 return;
             }
             const uint32_t bit = 1u << bind.metal_index;
-            if (slot_mask & bit) { log_prover("REJECT", "dup_slot", bind.metal_index); return; }
-            slot_mask |= bit;
+            if (declared_slot_mask & bit) { log_prover("REJECT", "dup_slot", bind.metal_index); return; }
+            declared_slot_mask |= bit;
+            desc_to_metal[bind.desc_slot] = static_cast<int8_t>(bind.metal_index);
         }
 
-        constexpr uint32_t kSigA = (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
-        constexpr uint32_t kSigB = (1u << 2)  | (1u << 3)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
-        constexpr uint32_t kSigC = (1u << 2)  | (1u << 3)  | (1u << 4)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
-        constexpr uint32_t kSigD = (1u << 0)  | (1u << 2)  | (1u << 3)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
-
-        int sig_kind = 0;
-        int8_t out_slot = -1, bias_slot = -1, res_slot = -1;
-        uint8_t has_buf23 = 0u;
-        uint32_t buf23_min_bytes = 0u;
-        if (slot_mask == kSigA) {
-            sig_kind = 1; out_slot = 27; bias_slot = -1; res_slot = -1; has_buf23 = 0u; buf23_min_bytes = 0u;
-        } else if (slot_mask == kSigB) {
-            sig_kind = 2; out_slot = 3;  bias_slot = 2;  res_slot = -1; has_buf23 = 1u; buf23_min_bytes = 284u;
-        } else if (slot_mask == kSigC) {
-            sig_kind = 3; out_slot = 4;  bias_slot = 2;  res_slot = 3;  has_buf23 = 1u; buf23_min_bytes = 364u;
-        } else if (slot_mask == kSigD) {
-            sig_kind = 4; out_slot = 3;  bias_slot = 2;  res_slot = 0;  has_buf23 = 1u; buf23_min_bytes = 284u;
-        } else {
-            log_prover("REJECT", "slot_mask_mismatch", slot_mask);
-            return;
-        }
-
-        // 2. Clean post-lowering NIR to pure SSA so buf26/buf23 byte offsets, dead FC branches,
-        //    and workgroup_id.y shifts are fully folded before structural inspection.
+        // 2. Clean post-lowering NIR to pure SSA FIRST so dead FC branches, unused wrapper args,
+        //    buf26/buf23 byte offsets, and workgroup_id.y shifts are folded before live-slot proving.
         NIR_PASS(_, b_.shader, nir_lower_continue_constructs);
         NIR_PASS(_, b_.shader, nir_split_struct_vars, nir_var_function_temp | nir_var_shader_temp);
         NIR_PASS(_, b_.shader, nir_lower_vars_to_ssa);
-        NIR_PASS(_, b_.shader, nir_opt_copy_prop);
-        NIR_PASS(_, b_.shader, nir_opt_constant_folding);
-        NIR_PASS(_, b_.shader, nir_opt_dead_cf);
-        NIR_PASS(_, b_.shader, nir_opt_dce);
+        for (int pass = 0; pass < 2; ++pass) {
+            NIR_PASS(_, b_.shader, nir_opt_copy_prop);
+            NIR_PASS(_, b_.shader, nir_opt_constant_folding);
+            NIR_PASS(_, b_.shader, nir_opt_dead_cf);
+            NIR_PASS(_, b_.shader, nir_opt_dce);
+        }
         NIR_PASS(_, b_.shader, nir_remove_dead_variables,
                  nir_var_function_temp | nir_var_shader_temp, nullptr);
 
@@ -542,14 +527,16 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                    woff == 284u || woff == 364u;
         };
 
-        auto resolve_res_slot = [](nir_def *d, uint32_t &out_slot) -> bool {
+        auto resolve_res_slot = [&](nir_def *d, uint32_t &out_slot) -> bool {
             for (int depth = 0; depth < 8 && d; ++depth) {
                 nir_instr *ins = nir_def_instr(d);
                 if (!ins) return false;
                 if (ins->type == nir_instr_type_load_const) {
                     uint64_t sv = 0;
                     if (!eval_const_u64(d, sv) || sv > 31u) return false;
-                    out_slot = static_cast<uint32_t>(sv);
+                    if (sv == kGmStageTableSlot) { out_slot = kGmStageTableSlot; return true; }
+                    if (desc_to_metal[sv] < 0) return false;
+                    out_slot = static_cast<uint32_t>(desc_to_metal[sv]);
                     return true;
                 }
                 if (ins->type == nir_instr_type_alu) {
@@ -566,7 +553,9 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                         nir_intrinsic_desc_set(intr) == 0u && nir_intrinsic_binding(intr) == 0u) {
                         uint64_t sv = 0;
                         if (!eval_const_u64(intr->src[0].ssa, sv) || sv > 31u) return false;
-                        out_slot = static_cast<uint32_t>(sv);
+                        if (sv == kGmStageTableSlot) { out_slot = kGmStageTableSlot; return true; }
+                        if (desc_to_metal[sv] < 0) return false;
+                        out_slot = static_cast<uint32_t>(desc_to_metal[sv]);
                         return true;
                     }
                 }
@@ -575,10 +564,12 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             return false;
         };
 
-        // Trace 64-bit global addresses emitted by FP32 simdgroup_matrix_8x8_load/store back to
-        // their stage-table Metal buffer slot (slot * 8 bytes in kGmStageTableSlot).
-        auto resolve_global_slot = [&](auto &self, nir_def *d, uint32_t &out_slot, int depth) -> bool {
-            if (!d || depth > 12) return false;
+        // Trace 64-bit global addresses emitted by FP32 simdgroup_matrix_8x8_load/store (including
+        // loop-carried pointer phis) back to their stage-table Metal buffer slot (slot * 8 bytes).
+        auto resolve_global_slot_rec = [&](auto &self, nir_def *d, uint32_t &out_slot,
+                                           int depth, std::unordered_set<const nir_def *> &visiting) -> bool {
+            if (!d || depth > 16) return false;
+            if (visiting.count(d)) { out_slot = UINT32_MAX; return true; }
             nir_instr *ins = nir_def_instr(d);
             if (!ins) return false;
             if (ins->type == nir_instr_type_intrinsic) {
@@ -594,31 +585,54 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                 }
                 return false;
             }
+            if (ins->type == nir_instr_type_phi) {
+                auto *phi = nir_instr_as_phi(ins);
+                visiting.insert(d);
+                uint32_t merged = UINT32_MAX;
+                bool ok = true;
+                nir_foreach_phi_src (psrc, phi) {
+                    uint32_t ps = UINT32_MAX;
+                    if (!self(self, psrc->src.ssa, ps, depth + 1, visiting)) { ok = false; break; }
+                    if (ps == UINT32_MAX) continue;
+                    if (merged == UINT32_MAX) merged = ps;
+                    else if (merged != ps) { ok = false; break; }
+                }
+                visiting.erase(d);
+                if (!ok) return false;
+                out_slot = merged;
+                return true;
+            }
             if (ins->type == nir_instr_type_alu) {
                 auto *alu = nir_instr_as_alu(ins);
                 if (alu->op == nir_op_mov || alu->op == nir_op_pack_64_2x32) {
-                    return self(self, alu->src[0].src.ssa, out_slot, depth + 1);
+                    return self(self, alu->src[0].src.ssa, out_slot, depth + 1, visiting);
                 }
                 if (alu->op == nir_op_pack_64_2x32_split) {
                     uint32_t s0 = UINT32_MAX, s1 = UINT32_MAX;
-                    if (self(self, alu->src[0].src.ssa, s0, depth + 1) &&
-                        self(self, alu->src[1].src.ssa, s1, depth + 1) && s0 == s1) {
-                        out_slot = s0;
+                    if (self(self, alu->src[0].src.ssa, s0, depth + 1, visiting) &&
+                        self(self, alu->src[1].src.ssa, s1, depth + 1, visiting)) {
+                        if (s0 != UINT32_MAX && s1 != UINT32_MAX && s0 != s1) return false;
+                        out_slot = (s0 != UINT32_MAX) ? s0 : s1;
                         return true;
                     }
                     return false;
                 }
                 if (alu->op == nir_op_iadd) {
-                    uint32_t s = UINT32_MAX;
-                    if (self(self, alu->src[0].src.ssa, s, depth + 1)) { out_slot = s; return true; }
-                    if (self(self, alu->src[1].src.ssa, s, depth + 1)) { out_slot = s; return true; }
+                    uint32_t s0 = UINT32_MAX, s1 = UINT32_MAX;
+                    const bool ok0 = self(self, alu->src[0].src.ssa, s0, depth + 1, visiting);
+                    const bool ok1 = self(self, alu->src[1].src.ssa, s1, depth + 1, visiting);
+                    if (ok0 && ok1 && s0 != UINT32_MAX && s1 != UINT32_MAX && s0 != s1) return false;
+                    if (ok0 && s0 != UINT32_MAX) { out_slot = s0; return true; }
+                    if (ok1 && s1 != UINT32_MAX) { out_slot = s1; return true; }
+                    if (ok0 || ok1) { out_slot = UINT32_MAX; return true; }
                     return false;
                 }
                 if (alu->op == nir_op_bcsel) {
                     uint32_t s1 = UINT32_MAX, s2 = UINT32_MAX;
-                    if (self(self, alu->src[1].src.ssa, s1, depth + 1) &&
-                        self(self, alu->src[2].src.ssa, s2, depth + 1) && s1 == s2) {
-                        out_slot = s1;
+                    if (self(self, alu->src[1].src.ssa, s1, depth + 1, visiting) &&
+                        self(self, alu->src[2].src.ssa, s2, depth + 1, visiting)) {
+                        if (s1 != UINT32_MAX && s2 != UINT32_MAX && s1 != s2) return false;
+                        out_slot = (s1 != UINT32_MAX) ? s1 : s2;
                         return true;
                     }
                     return false;
@@ -626,6 +640,121 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             }
             return false;
         };
+        auto resolve_global_slot = [&](nir_def *d, uint32_t &out_slot) -> bool {
+            std::unordered_set<const nir_def *> visiting;
+            out_slot = UINT32_MAX;
+            return resolve_global_slot_rec(resolve_global_slot_rec, d, out_slot, 0, visiting) &&
+                   out_slot < 31u;
+        };
+
+        // 3. Pass 1: Collect live-accessed Metal buffer slots (matching dead-arg-pruned SPIR-V).
+        uint32_t used_read_mask = 0u, used_write_mask = 0u;
+        nir_foreach_function_impl (impl, b_.shader) {
+            nir_foreach_block (block, impl) {
+                nir_foreach_instr (instr, block) {
+                    if (instr->type == nir_instr_type_tex || instr->type == nir_instr_type_call) {
+                        log_prover("REJECT", "tex_or_call");
+                        return;
+                    }
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    auto *intr = nir_instr_as_intrinsic(instr);
+                    switch (intr->intrinsic) {
+                        case nir_intrinsic_load_ssbo:
+                        case nir_intrinsic_load_ubo: {
+                            uint32_t slot = UINT32_MAX;
+                            if (!resolve_res_slot(intr->src[0].ssa, slot)) {
+                                log_prover("REJECT", "unresolved_load_slot");
+                                return;
+                            }
+                            if (slot == kGmStageTableSlot) break;
+                            if ((declared_slot_mask & (1u << slot)) == 0u) {
+                                log_prover("REJECT", "undeclared_load_slot", slot);
+                                return;
+                            }
+                            used_read_mask |= (1u << slot);
+                            break;
+                        }
+                        case nir_intrinsic_store_ssbo: {
+                            uint32_t slot = UINT32_MAX;
+                            if (!resolve_res_slot(intr->src[1].ssa, slot)) {
+                                log_prover("REJECT", "unresolved_store_slot");
+                                return;
+                            }
+                            if (slot == kGmStageTableSlot || (declared_slot_mask & (1u << slot)) == 0u) {
+                                log_prover("REJECT", "undeclared_store_slot", slot);
+                                return;
+                            }
+                            used_write_mask |= (1u << slot);
+                            break;
+                        }
+                        case nir_intrinsic_load_global: {
+                            uint32_t slot = UINT32_MAX;
+                            if (!resolve_global_slot(intr->src[0].ssa, slot) ||
+                                (declared_slot_mask & (1u << slot)) == 0u) {
+                                log_prover("REJECT", "unresolved_load_global", slot);
+                                return;
+                            }
+                            used_read_mask |= (1u << slot);
+                            break;
+                        }
+                        case nir_intrinsic_store_global: {
+                            uint32_t slot = UINT32_MAX;
+                            if (!resolve_global_slot(intr->src[1].ssa, slot) ||
+                                (declared_slot_mask & (1u << slot)) == 0u) {
+                                log_prover("REJECT", "unresolved_store_global", slot);
+                                return;
+                            }
+                            used_write_mask |= (1u << slot);
+                            break;
+                        }
+                        case nir_intrinsic_ssbo_atomic:
+                        case nir_intrinsic_ssbo_atomic_swap:
+                        case nir_intrinsic_global_atomic:
+                        case nir_intrinsic_global_atomic_swap:
+                        case nir_intrinsic_image_load:
+                        case nir_intrinsic_image_store:
+                        case nir_intrinsic_bindless_image_load:
+                        case nir_intrinsic_bindless_image_store:
+                            log_prover("REJECT", "atomic_or_image");
+                            return;
+                        default:
+                            break;
+                    }
+                }
+            }
+        }
+
+        const uint32_t used_slot_mask = used_read_mask | used_write_mask;
+        constexpr uint32_t kSigA = (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+        constexpr uint32_t kSigB = (1u << 2)  | (1u << 3)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
+        constexpr uint32_t kSigC = (1u << 2)  | (1u << 3)  | (1u << 4)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
+        constexpr uint32_t kSigD = (1u << 0)  | (1u << 2)  | (1u << 3)  | (1u << 23) | (1u << 26) | (1u << 28) | (1u << 29);
+
+        int sig_kind = 0;
+        int8_t out_slot = -1, bias_slot = -1, res_slot = -1;
+        uint8_t has_buf23 = 0u;
+        uint32_t buf23_min_bytes = 0u;
+        if (used_slot_mask == kSigA) {
+            sig_kind = 1; out_slot = 27; bias_slot = -1; res_slot = -1; has_buf23 = 0u; buf23_min_bytes = 0u;
+        } else if (used_slot_mask == kSigB) {
+            sig_kind = 2; out_slot = 3;  bias_slot = 2;  res_slot = -1; has_buf23 = 1u; buf23_min_bytes = 284u;
+        } else if (used_slot_mask == kSigC) {
+            sig_kind = 3; out_slot = 4;  bias_slot = 2;  res_slot = 3;  has_buf23 = 1u; buf23_min_bytes = 364u;
+        } else if (used_slot_mask == kSigD) {
+            sig_kind = 4; out_slot = 3;  bias_slot = 2;  res_slot = 0;  has_buf23 = 1u; buf23_min_bytes = 284u;
+        } else {
+            log_prover("REJECT", "slot_mask_mismatch", used_slot_mask, used_write_mask);
+            return;
+        }
+        const uint32_t out_bit = 1u << static_cast<uint32_t>(out_slot);
+        if (used_write_mask != out_bit) {
+            log_prover("REJECT", "write_mask_mismatch", used_write_mask, out_bit);
+            return;
+        }
+        if ((used_read_mask & out_bit) != 0u) {
+            log_prover("REJECT", "out_slot_read", used_read_mask, out_bit);
+            return;
+        }
 
         auto is_allowed_data_read_slot = [&](uint32_t s) -> bool {
             return s == 29u || s == 28u ||
@@ -735,7 +864,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             }
                             case nir_intrinsic_load_global: {
                                 uint32_t slot = UINT32_MAX;
-                                if (!resolve_global_slot(resolve_global_slot, intr->src[0].ssa, slot, 0) ||
+                                if (!resolve_global_slot(intr->src[0].ssa, slot) ||
                                     !is_allowed_data_read_slot(slot) || intr->def.bit_size != 32u) {
                                     forbidden = true; reject_reason = "bad_load_global";
                                     reject_a = slot; reject_b = intr->def.bit_size;
@@ -744,7 +873,7 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             }
                             case nir_intrinsic_store_global: {
                                 uint32_t slot = UINT32_MAX;
-                                if (!resolve_global_slot(resolve_global_slot, intr->src[1].ssa, slot, 0) ||
+                                if (!resolve_global_slot(intr->src[1].ssa, slot) ||
                                     slot != static_cast<uint32_t>(out_slot) ||
                                     intr->src[0].ssa->bit_size != 32u) {
                                     forbidden = true; reject_reason = "bad_store_global";

@@ -2396,6 +2396,7 @@ struct MpsProverCase {
    bool extra_slot;
    bool vec4_stride_load;
    bool unrolled_fma_loop;
+   bool dead_mps_wrapper_args;
    bool expect_ok;
 };
 
@@ -2510,8 +2511,20 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
       v_out  = add_arg(AirArgKind::Buffer, 3u, data_ptr_ty, 1u, 2u);
       v_b23  = add_arg(AirArgKind::Buffer, 23u, 5u, 2u, 1u);
    }
+   uint32_t v_extra = 0u;
    if (tc.extra_slot) {
-      (void)add_arg(AirArgKind::Buffer, 15u, 4u, 1u, 1u);
+      v_extra = add_arg(AirArgKind::Buffer, 15u, 4u, 1u, 1u);
+   }
+   if (tc.dead_mps_wrapper_args) {
+      /* Match declared-but-unused MPSGraph stitched wrapper params (0x3e800007 / 0x3e80000f / 0x3e80001f). */
+      if (tc.sig_kind != 4) (void)add_arg(AirArgKind::Buffer, 0u, 4u, 1u, 1u);
+      (void)add_arg(AirArgKind::Buffer, 1u, 4u, 1u, 1u);
+      if (tc.sig_kind == 1) {
+         (void)add_arg(AirArgKind::Buffer, 2u, 4u, 1u, 1u);
+         (void)add_arg(AirArgKind::Buffer, 23u, 5u, 2u, 1u);
+      }
+      (void)add_arg(AirArgKind::Buffer, 25u, 5u, 2u, 1u);
+      if (tc.sig_kind != 1) (void)add_arg(AirArgKind::Buffer, 27u, 4u, 1u, 1u);
    }
 
    auto add_ci32 = [&](uint32_t val) -> uint32_t {
@@ -2717,6 +2730,12 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
          fa.operands = {val, rv};
          val = emit(std::move(fa));
       }
+      if (v_extra != 0u) {
+         const uint32_t ev = load_data(v_extra, acc_idx, 4u, 2u);
+         AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = 2; fa.opcode = 0;
+         fa.operands = {val, ev};
+         val = emit(std::move(fa));
+      }
    }
 
    AirInst og; og.kind = InstKind::Gep; og.type_id = data_ptr_ty; og.aux_type_id = data_val_ty;
@@ -2768,33 +2787,36 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
    static constexpr const char *kMangled = "_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCEv";
    static constexpr const char *kTemplated = "_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCIffEET_v";
    const MpsProverCase cases[] = {
-       {"sig_a_1x1_none_raw",     kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_a_kxk_none_mangled", kMangled,   1, 2, 0, true,  4, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_b_1x1_bias",         kRaw,       2, 1, 1, false, 5, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_b_kxk_relu",         kMangled,   2, 2, 2, true,  6, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_b_kxk_relu6",        kRaw,       2, 3, 3, false, 5, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_b_kxk_tanh_sig",     kMangled,   2, 2, 6, false, 5, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_c_kxk_bias_res",     kRaw,       3, 2, 4, true,  4, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_d_strided_relu_res", kMangled,   4, 3, 5, false, 5, true,  false, false, false, false, false, false, false, false, true},
-       /* Regression cases: templated Itanium name, uint4/uint2 vector stride loads, unrolled FMA inner loop */
-       {"sig_b_templated_name",   kTemplated, 2, 2, 2, false, 5, true,  false, false, false, false, false, false, false, false, true},
-       {"sig_b_vec4_b23_strides", kTemplated, 2, 2, 1, false, 5, true,  false, false, false, false, false, false, true,  false, true},
-       {"sig_b_unrolled_fma",     kRaw,       2, 2, 2, false, 5, true,  false, false, false, false, false, false, true,  true,  true},
+       {"sig_a_1x1_none_raw",     kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_a_kxk_none_mangled", kMangled,   1, 2, 0, true,  4, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_b_1x1_bias",         kRaw,       2, 1, 1, false, 5, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_b_kxk_relu",         kMangled,   2, 2, 2, true,  6, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_b_kxk_relu6",        kRaw,       2, 3, 3, false, 5, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_b_kxk_tanh_sig",     kMangled,   2, 2, 6, false, 5, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_c_kxk_bias_res",     kRaw,       3, 2, 4, true,  4, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_d_strided_relu_res", kMangled,   4, 3, 5, false, 5, true,  false, false, false, false, false, false, false, false, false, true},
+       /* Regression cases: templated Itanium name, uint4/uint2 vector stride loads, unrolled FMA, dead wrapper args */
+       {"sig_b_templated_name",   kTemplated, 2, 2, 2, false, 5, true,  false, false, false, false, false, false, false, false, false, true},
+       {"sig_b_vec4_b23_strides", kTemplated, 2, 2, 1, false, 5, true,  false, false, false, false, false, false, true,  false, false, true},
+       {"sig_b_unrolled_fma",     kRaw,       2, 2, 2, false, 5, true,  false, false, false, false, false, false, true,  true,  false, true},
+       {"sig_a_dead_wrapper_args",kRaw,       1, 2, 0, false, 5, true,  false, false, false, false, false, false, true,  true,  true,  true},
+       {"sig_b_dead_wrapper_args",kRaw,       2, 2, 2, false, 5, true,  false, false, false, false, false, false, true,  true,  true,  true},
+       {"sig_c_dead_wrapper_args",kRaw,       3, 2, 4, false, 5, true,  false, false, false, false, false, false, true,  true,  true,  true},
        /* Negative fail-closed cases */
-       {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false},
-       {"neg_no_simd32",          kRaw,       1, 1, 0, false, 5, false, false, false, false, false, false, false, false, false, false},
-       {"neg_bad_b26_off",        kRaw,       1, 2, 0, false, 5, true,  true,  false, false, false, false, false, false, false, false},
-       {"neg_bad_b23_off",        kRaw,       2, 1, 1, false, 5, true,  false, true,  false, false, false, false, false, false, false},
-       {"neg_bad_fconst",         kRaw,       2, 1, 1, false, 5, true,  false, false, true,  false, false, false, false, false, false},
-       {"neg_bad_fsub",           kRaw,       1, 1, 0, false, 5, true,  false, false, false, true,  false, false, false, false, false},
-       {"neg_bad_fp16",           kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, true,  false, false, false, false},
-       {"neg_extra_slot",         kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, false, true,  false, false, false},
+       {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false, false},
+       {"neg_no_simd32",          kRaw,       1, 1, 0, false, 5, false, false, false, false, false, false, false, false, false, false, false},
+       {"neg_bad_b26_off",        kRaw,       1, 2, 0, false, 5, true,  true,  false, false, false, false, false, false, false, false, false},
+       {"neg_bad_b23_off",        kRaw,       2, 1, 1, false, 5, true,  false, true,  false, false, false, false, false, false, false, false},
+       {"neg_bad_fconst",         kRaw,       2, 1, 1, false, 5, true,  false, false, true,  false, false, false, false, false, false, false},
+       {"neg_bad_fsub",           kRaw,       1, 1, 0, false, 5, true,  false, false, false, true,  false, false, false, false, false, false},
+       {"neg_bad_fp16",           kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, true,  false, false, false, false, false},
+       {"neg_extra_slot",         kRaw,       1, 1, 0, false, 5, true,  false, false, false, false, false, true,  false, false, false, false},
    };
    for (const auto &tc : cases) {
       if (run_mps_prover_case(nir_opts, tc) != 0)
          return 1;
    }
-   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (11 positive + 8 negative cases)\n", target_name);
+   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (14 positive + 8 negative cases)\n", target_name);
    return 0;
 }
 
