@@ -5,6 +5,7 @@
 #include "gm_mesa_aco_internal.h"
 #include "../gm_mesa_nir_opts.h"
 #include <cstdlib>
+#include <unordered_set>
 
 using namespace gm::aco_detail;
 
@@ -686,6 +687,101 @@ promote_shared_barriers_for_device_rw(nir_shader *nir)
 } // namespace
 
 /* Whether an instruction accesses a private array of more than 64 bytes at a variable index. */
+/* Collapse phi webs whose only non-phi, non-undef incoming values are a single constant
+ * or dominating SSA def (e.g. loop-carried epilogue bounds that hold the same constant
+ * across all incoming and backedge paths). */
+static bool
+opt_phi_web_single_val(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      bool impl_progress = false;
+      std::vector<nir_phi_instr *> phis;
+      nir_foreach_block (block, impl) {
+         nir_foreach_phi (phi, block)
+            phis.push_back(phi);
+      }
+      if (phis.empty())
+         continue;
+      std::unordered_set<nir_phi_instr *> visited;
+      for (nir_phi_instr *root : phis) {
+         if (visited.count(root))
+            continue;
+         std::vector<nir_phi_instr *> web;
+         std::unordered_set<nir_phi_instr *> in_web;
+         web.push_back(root);
+         in_web.insert(root);
+         nir_def *unique_ext = nullptr;
+         bool ok = true;
+         for (size_t i = 0; i < web.size() && ok; ++i) {
+            nir_phi_instr *p = web[i];
+            nir_foreach_phi_src (src, p) {
+               nir_def *d = src->src.ssa;
+               nir_instr *di = nir_def_instr(d);
+               if (di->type == nir_instr_type_phi) {
+                  nir_phi_instr *np = nir_instr_as_phi(di);
+                  if (visited.count(np)) {
+                     ok = false;
+                     break;
+                  }
+                  if (in_web.insert(np).second)
+                     web.push_back(np);
+               } else if (di->type == nir_instr_type_undef) {
+                  continue;
+               } else if (!unique_ext) {
+                  unique_ext = d;
+               } else if (unique_ext != d) {
+                  if (nir_def_instr(unique_ext)->type == nir_instr_type_load_const &&
+                      di->type == nir_instr_type_load_const) {
+                     const nir_load_const_instr *c1 =
+                         nir_instr_as_load_const(nir_def_instr(unique_ext));
+                     const nir_load_const_instr *c2 = nir_instr_as_load_const(di);
+                     if (c1->def.num_components == c2->def.num_components &&
+                         c1->def.bit_size == c2->def.bit_size &&
+                         std::memcmp(c1->value, c2->value,
+                                     c1->def.num_components * sizeof(nir_const_value)) == 0) {
+                        continue;
+                     }
+                  }
+                  ok = false;
+                  break;
+               }
+            }
+         }
+         if (!ok || !unique_ext)
+            continue;
+         nir_metadata_require(impl, nir_metadata_dominance);
+         const bool is_const = (nir_def_instr(unique_ext)->type == nir_instr_type_load_const);
+         bool dom_ok = true;
+         nir_block *ext_blk = nir_def_instr(unique_ext)->block;
+         for (nir_phi_instr *p : web) {
+            if (!nir_block_dominates(ext_blk, p->instr.block)) {
+               dom_ok = false;
+               break;
+            }
+         }
+         if (!dom_ok) {
+            if (!is_const)
+               continue;
+            nir_builder b = nir_builder_at(nir_before_impl(impl));
+            const nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(unique_ext));
+            unique_ext = nir_build_imm(&b, lc->def.num_components, lc->def.bit_size, lc->value);
+         }
+         for (nir_phi_instr *p : web) {
+            visited.insert(p);
+            nir_def_rewrite_uses(&p->def, unique_ext);
+            nir_instr_remove(&p->instr);
+            impl_progress = true;
+         }
+      }
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
 static bool
 indexes_private_array(nir_instr *instr)
 {
@@ -700,37 +796,59 @@ indexes_private_array(nir_instr *instr)
       return false;
    unsigned size, align;
    glsl_get_natural_size_align_bytes(var->type, &size, &align);
-   return size > 64 && nir_deref_instr_has_indirect(deref);
+   return size >= 64 && nir_deref_instr_has_indirect(deref);
 }
 
-/* Marks the innermost loops with a known, short trip count that index such arrays. A thread holds up
- * to 128 elements of the usual cooperative tensors. Mesa's own heuristic only sees indices that are the
- * loop counter itself. */
-static void
-select_private_array_loops(struct exec_list *list, nir_loop *parent)
+static bool
+list_indexes_private_array(struct exec_list *list)
 {
    foreach_list_typed (nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         select_private_array_loops(&nif->then_list, parent);
-         select_private_array_loops(&nif->else_list, parent);
+         if (list_indexes_private_array(&nif->then_list) ||
+             list_indexes_private_array(&nif->else_list))
+            return true;
       } else if (node->type == nir_cf_node_loop) {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         select_private_array_loops(&loop->body, loop);
-      } else if (parent && parent->control == nir_loop_control_none && parent->info &&
-                 parent->info->exact_trip_count_known && parent->info->max_trip_count <= 128 &&
-                 parent->info->max_trip_count * parent->info->instr_cost <= 8192) {
+         if (list_indexes_private_array(&nir_cf_node_as_loop(node)->body))
+            return true;
+      } else if (node->type == nir_cf_node_block) {
          nir_foreach_instr (instr, nir_cf_node_as_block(node)) {
             if (indexes_private_array(instr))
-               parent->control = nir_loop_control_unroll;
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Marks loops (including nested loops) with a known, bounded trip count whose body
+ * indirectly indexes a private array. Mesa's built-in heuristic only sees indices that
+ * are the loop counter itself, missing shifted/strided byte-offset expressions. */
+static void
+select_private_array_loops(struct exec_list *list)
+{
+   foreach_list_typed (nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         select_private_array_loops(&nif->then_list);
+         select_private_array_loops(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         select_private_array_loops(&loop->body);
+         if (loop->control == nir_loop_control_none && loop->info &&
+             loop->info->exact_trip_count_known && loop->info->max_trip_count <= 128 &&
+             loop->info->max_trip_count * loop->info->instr_cost <= 32768 &&
+             list_indexes_private_array(&loop->body)) {
+            loop->control = nir_loop_control_unroll;
          }
       }
    }
 }
 
-/* Unroll loops that index private arrays (cooperative tensor storage above all) while the arrays
- * are still variables. Afterwards constant elements become registers; any array that still has a
- * variable index moves to scratch memory, where every access costs a memory instruction. */
+/* Unroll loops that index private arrays (cooperative tensors and convolution register
+ * tiles above all) while the arrays are still variables. Afterwards constant elements
+ * split/shrink into SSA registers; any array that still has a variable index moves to
+ * scratch memory, where every access costs a memory instruction. */
 void
 gm_mesa_unroll_private_array_loops(nir_shader *nir)
 {
@@ -745,7 +863,7 @@ gm_mesa_unroll_private_array_loops(nir_shader *nir)
          if (!glsl_type_is_array(var->type) || glsl_contains_opaque(var->type))
             continue;
          glsl_get_natural_size_align_bytes(var->type, &size, &align);
-         has_array |= size > 64;
+         has_array |= size >= 64;
       }
       /* Traversal loops manage their stacks themselves. */
       nir_foreach_block (block, impl) {
@@ -758,23 +876,39 @@ gm_mesa_unroll_private_array_loops(nir_shader *nir)
    }
    if (!has_array)
       return;
+   NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
    bool progress = true;
-   for (int iter = 0; progress && iter < 8; ++iter) {
+   for (int iter = 0; progress && iter < 16; ++iter) {
       progress = false;
-      NIR_PASS(_, nir, nir_opt_remove_phis);
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, nir_opt_dead_cf);
-      NIR_PASS(_, nir, nir_opt_loop);
-      NIR_PASS(_, nir, nir_opt_cse);
-      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_deref);
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+      NIR_PASS(progress, nir, nir_remove_dead_variables, nir_var_function_temp, nullptr);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(progress, nir, nir_opt_loop);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, gm_mesa_opt_undef_phi_cycles);
+      NIR_PASS(progress, nir, opt_phi_web_single_val);
+      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_dce);
       nir_foreach_function_impl (impl, nir) {
-         nir_metadata_require(impl, nir_metadata_loop_analysis, nir->options->force_indirect_unrolling, false);
-         select_private_array_loops(&impl->body, nullptr);
+         nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_function_temp, false);
+         select_private_array_loops(&impl->body);
       }
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
-      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_remove_phis);
    }
+   NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, nullptr);
 }
 
 gm_aco_compiled_shader
@@ -863,7 +997,10 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       gm_mesa_unroll_private_array_loops(nir);
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
+      if (gm_mesa_opt_env_enabled("GARNET_OPT_LARGE_CONSTANTS", "GARNET_NO_OPT_LARGE_CONSTANTS")) {
+         NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
+      }
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
                glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
                static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
@@ -884,7 +1021,10 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
       NIR_PASS(_, nir, nir_lower_continue_constructs);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       gm_mesa_unroll_private_array_loops(nir);
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
+      if (gm_mesa_opt_env_enabled("GARNET_OPT_LARGE_CONSTANTS", "GARNET_NO_OPT_LARGE_CONSTANTS")) {
+         NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
+      }
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
                glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
                static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
@@ -1182,7 +1322,12 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    vec_opts.cb_data = &ac_cfg;
    vec_opts.bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared;
    vec_opts.has_shared2_amd = true;
-   NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
+   bool vec_progress = false;
+   NIR_PASS(vec_progress, nir, nir_opt_load_store_vectorize, &vec_opts);
+   if (vec_progress) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+   }
 
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
    if (rad_info->gfx_level >= GFX12 && opts.enable_lds_read_b128 &&
@@ -1236,6 +1381,7 @@ gm_mesa_compile_compute_nir(nir_shader *nir,
    if (gm_mesa_opt_env_enabled("GARNET_OPT_FLIP_IF_MEM", "GARNET_NO_OPT_FLIP_IF_MEM")) {
       if (gm_mesa_nir_shader_has_loops(nir))
          NIR_PASS(_, nir, nir_opt_licm, nullptr);
+      NIR_PASS(_, nir, nir_opt_algebraic_sorts);
       if (rad_info->gfx_level >= GFX11)
          NIR_PASS(_, nir, ac_nir_opt_flip_if_for_mem_loads);
       const nir_opt_uub_options uub_opts = {};

@@ -341,6 +341,7 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
         if (op == "air.get_null_simdgroup_event") {
             handled = true;
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             out.is_ptr = true;
             out.ptr.kind = PtrKind::PredicatedOff;
             out.ptr.is_null_tex = true;
@@ -350,6 +351,7 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
         if (op == "air.is_null_simdgroup_event") {
             handled = true;
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             if (args.empty() || !args[0].is_ptr) {
                 return fail(GM_AIR_ERR_INVALID_ARGUMENT, name + " missing event pointer");
             }
@@ -359,6 +361,7 @@ bool AirToNirLowerer::lower_wmma_or_tensor_intrinsic(
         if (op == "air.wait_simdgroup_events") {
             handled = true;
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             struct _nir_barrier_indices bi{};
             bi.execution_scope = SCOPE_SUBGROUP;
             bi.memory_scope = SCOPE_SUBGROUP;

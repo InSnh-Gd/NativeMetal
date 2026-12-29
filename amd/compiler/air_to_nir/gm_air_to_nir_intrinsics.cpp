@@ -694,7 +694,10 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if (name == "air.wg.barrier" || name == "air.simdgroup.barrier") {
             struct _nir_barrier_indices idx{};
             const bool is_simd = (name == "air.simdgroup.barrier");
-            if (is_simd) meta_.uses_subgroups = true;
+            if (is_simd) {
+                meta_.uses_subgroups = true;
+                meta_.requires_simdgroup_32 = true;
+            }
             if (legacy_v34_mode()) {
                 idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
                 idx.memory_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
@@ -2167,6 +2170,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
              starts_with(op, "air.quad_xor.")) && a0()) {
             meta_.uses_subgroups = true;
             const bool is_quad = starts_with(op, "air.quad_");
+            if (!is_quad) meta_.requires_simdgroup_32 = true;
             const bool is_bf16_arith = op_is_bf16 && (contains(op, "_sum.") || contains(op, "_product.") ||
                                                       contains(op, "_min.") || contains(op, "_max."));
             nir_def *v = is_bf16_arith ? fa0() : a0();
@@ -2193,6 +2197,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
              starts_with(op, "air.simd_prefix_inclusive_product.") ||
              starts_with(op, "air.simd_prefix_exclusive_product.")) && a0()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *v = op_is_bf16 ? fa0() : a0();
             const bool is_inc = contains(op, "_inclusive_");
             const bool is_prod = contains(op, "_product.");
@@ -2299,24 +2304,28 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *lane = as_u32(a1());
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_down.") && a0() && a1()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *delta = as_u32(a1());
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_down(&b_, c, delta); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_up.") && a0() && a1()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *delta = as_u32(a1());
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_up(&b_, c, delta); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_xor.") && a0() && a1()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *mask = as_u32(a1());
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
             return true;
@@ -2324,6 +2333,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         if ((starts_with(op, "air.simd_shuffle_rotate_down.") || starts_with(op, "air.simd_shuffle_rotate_up.")) &&
             a0() && a1()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             const bool is_down = starts_with(op, "air.simd_shuffle_rotate_down.");
             nir_def *inv = nir_load_subgroup_invocation(&b_);
             nir_def *sz_m1 = nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1);
@@ -2334,30 +2344,35 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         if (starts_with(op, "air.simd_broadcast.") && a0() && a1()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *lane = as_u32(a1());
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_invocation(&b_, c, lane); });
             return true;
         }
         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
             return true;
         }
         // 4. Subgroup votes, ballot, active_threads_mask, elect
         if (op == "air.simd_all" && a0()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
             out.ssa = _nir_build_vote_all(&b_, 1, cond);
             return true;
         }
         if (op == "air.simd_any" && a0()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
             out.ssa = _nir_build_vote_any(&b_, 1, cond);
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
@@ -2366,6 +2381,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         if (starts_with(op, "air.simd_active_threads_mask")) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             out.ssa = _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
@@ -2373,6 +2389,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         if (op == "air.simd_is_first") {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             out.ssa = _nir_build_elect(&b_, 1);
             return true;
         }
@@ -2423,6 +2440,7 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
                 return true;
             }
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             nir_def *v = a0();
             const unsigned nc = std::min<unsigned>(v->num_components, 16u);
             nir_def *all_eq = nullptr;
@@ -2439,21 +2457,25 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name, const AirIns
         }
         if (starts_with(op, "air.get_simdgroup_size")) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             out.ssa = cast_sysval_to_type(nir_load_subgroup_size(&b_), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_thread_index_in_simdgroup")) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             out.ssa = cast_sysval_to_type(nir_load_subgroup_invocation(&b_), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_simdgroup_index_in_threadgroup")) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             out.ssa = cast_sysval_to_type(nir_load_subgroup_id(&b_), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_simdgroups_per_threadgroup")) {
             meta_.uses_subgroups = true;
+            meta_.requires_simdgroup_32 = true;
             out.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), inst.type_id);
             return true;
         }

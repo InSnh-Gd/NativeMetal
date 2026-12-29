@@ -279,10 +279,11 @@ GmAirNirOutput AirToNirLowerer::run() {
             meta_.bindings.push_back(vb);
         }
 
-        // Enforce explicit Metal simdgroup=32 contract on GFX12 (where CS default is 64).
-        if (meta_.uses_subgroups || meta_.requires_simdgroup_32 || entry_.requires_simdgroup_32) {
+        // Enforce explicit Metal simdgroup=32 contract on GFX12 (where CS default is 64)
+        // only when reachable post-specialization NIR actually uses 32-lane simdgroup ops
+        // (quad-only ops and dead-pruned function-constant branches stay eligible for Wave64).
+        if (meta_.requires_simdgroup_32) {
             meta_.uses_subgroups = true;
-            meta_.requires_simdgroup_32 = true;
             const uint8_t sg_sz = static_cast<uint8_t>(
                 compiler_opts_.simdgroup_wave_size ? compiler_opts_.simdgroup_wave_size : 32u);
             b_.shader->info.min_subgroup_size = sg_sz;

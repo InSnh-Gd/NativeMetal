@@ -70,12 +70,21 @@ void parse_texture_type_name(const std::string &tn, AirArgMeta &arg) {
     }
 }
 
-bool is_simdgroup_arg_kind(AirArgKind k) {
+bool is_simdgroup_32_arg_kind(AirArgKind k) {
     switch (k) {
         case AirArgKind::ThreadIndexInSimdgroup:
         case AirArgKind::SimdgroupIndexInThreadgroup:
         case AirArgKind::ThreadsPerSimdgroup:
         case AirArgKind::SimdgroupsPerThreadgroup:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_simdgroup_arg_kind(AirArgKind k) {
+    if (is_simdgroup_32_arg_kind(k)) return true;
+    switch (k) {
         case AirArgKind::ThreadIndexInQuadgroup:
         case AirArgKind::QuadgroupIndexInThreadgroup:
         case AirArgKind::ThreadsPerQuadgroup:
@@ -86,9 +95,18 @@ bool is_simdgroup_arg_kind(AirArgKind k) {
     }
 }
 
-bool function_uses_simdgroup_ops(const AirModule &mod,
-                                 const AirFunction *entry_fn) {
-    if (!entry_fn || entry_fn->is_declaration) return false;
+bool is_simdgroup_32_intrinsic_name(const std::string &name) {
+    return name == "air.simdgroup.barrier" ||
+           name.rfind("air.simd_", 0) == 0 ||
+           name.rfind("air.simdgroup_", 0) == 0 ||
+           (name.rfind("__tensorops_impl_", 0) == 0 && name.find("_run_single_thread_") == std::string::npos);
+}
+
+void function_scan_simdgroup_ops(const AirModule &mod,
+                                 const AirFunction *entry_fn,
+                                 bool &out_uses_simdgroup,
+                                 bool &out_requires_simdgroup_32) {
+    if (!entry_fn || entry_fn->is_declaration) return;
     std::vector<const AirFunction *> worklist;
     std::unordered_set<const AirFunction *> seen;
     worklist.push_back(entry_fn);
@@ -102,7 +120,11 @@ bool function_uses_simdgroup_ops(const AirModule &mod,
                 const AirFunction *callee = mod.lookup_function(inst.callee_val_id);
                 if (!callee) continue;
                 if (is_simdgroup_intrinsic_name(callee->name)) {
-                    return true;
+                    out_uses_simdgroup = true;
+                    if (is_simdgroup_32_intrinsic_name(callee->name)) {
+                        out_requires_simdgroup_32 = true;
+                        return;
+                    }
                 }
                 if (!callee->is_declaration && seen.insert(callee).second) {
                     worklist.push_back(callee);
@@ -110,7 +132,6 @@ bool function_uses_simdgroup_ops(const AirModule &mod,
             }
         }
     }
-    return false;
 }
 
 void function_scan_rt_ops(const AirModule &mod,
@@ -755,7 +776,9 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         AirArgMeta arg = parse_arg_node(mod, *im);
                         if (is_simdgroup_arg_kind(arg.kind)) {
                             ep.uses_simdgroup = true;
-                            ep.requires_simdgroup_32 = true;
+                            if (is_simdgroup_32_arg_kind(arg.kind)) {
+                                ep.requires_simdgroup_32 = true;
+                            }
                         }
                         if (arg.kind == AirArgKind::PositionInPatch || arg.kind == AirArgKind::PatchId ||
                             arg.kind == AirArgKind::PatchControlPoint) {
@@ -957,9 +980,8 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
             ep.rt_uses_ift = true;
         }
         function_scan_rt_ops(mod, fn, ep);
-        if (!ep.requires_simdgroup_32 && function_uses_simdgroup_ops(mod, fn)) {
-            ep.uses_simdgroup = true;
-            ep.requires_simdgroup_32 = true;
+        if (!ep.requires_simdgroup_32) {
+            function_scan_simdgroup_ops(mod, fn, ep.uses_simdgroup, ep.requires_simdgroup_32);
         }
         mod.entries.push_back(std::move(ep));
     }

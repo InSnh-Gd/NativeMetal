@@ -631,7 +631,10 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_continue_constructs);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    gm_mesa_unroll_private_array_loops(nir);
-   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 64,
+   if (gm_mesa_opt_env_enabled("GARNET_OPT_LARGE_CONSTANTS", "GARNET_NO_OPT_LARGE_CONSTANTS")) {
+      NIR_PASS(_, nir, nir_opt_large_constants, glsl_get_natural_size_align_bytes, 16);
+   }
+   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
             glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
             static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp),
@@ -783,7 +786,12 @@ run_gfx12_common_nir_backend_passes(nir_shader *nir,
    vec_opts.cb_data = &ac_cfg;
    vec_opts.bounds_checked_modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared;
    vec_opts.has_shared2_amd = true;
-   NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
+   bool vec_progress = false;
+   NIR_PASS(vec_progress, nir, nir_opt_load_store_vectorize, &vec_opts);
+   if (vec_progress) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+   }
 
    NIR_PASS(_, nir, ac_nir_lower_mem_access_bit_sizes, rad_info->gfx_level, false);
    if (rad_info->gfx_level >= GFX12 &&

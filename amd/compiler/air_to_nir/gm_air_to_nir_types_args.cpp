@@ -1294,18 +1294,22 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 break;
             case AirArgKind::ThreadIndexInSimdgroup:
                 meta_.uses_subgroups = true;
+                meta_.requires_simdgroup_32 = true;
                 av.ssa = cast_sysval_to_type(nir_load_subgroup_invocation(&b_), tid);
                 break;
             case AirArgKind::SimdgroupIndexInThreadgroup:
                 meta_.uses_subgroups = true;
+                meta_.requires_simdgroup_32 = true;
                 av.ssa = cast_sysval_to_type(nir_load_subgroup_id(&b_), tid);
                 break;
             case AirArgKind::ThreadsPerSimdgroup:
                 meta_.uses_subgroups = true;
+                meta_.requires_simdgroup_32 = true;
                 av.ssa = cast_sysval_to_type(nir_load_subgroup_size(&b_), tid);
                 break;
             case AirArgKind::SimdgroupsPerThreadgroup:
                 meta_.uses_subgroups = true;
+                meta_.requires_simdgroup_32 = true;
                 av.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), tid);
                 break;
             case AirArgKind::ThreadIndexInQuadgroup:

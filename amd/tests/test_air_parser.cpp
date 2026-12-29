@@ -285,7 +285,8 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
                                                  bool add_mesh_entry,
                                                  uint64_t kernel_type_override = 12u,
                                                  uint64_t constant_type = 4u,
-                                                 uint32_t load_align_enc = 3u) {
+                                                 uint32_t load_align_enc = 3u,
+                                                 bool add_quad_arg = false) {
     BitWriter bw;
     bw.write_magic();
 
@@ -484,8 +485,11 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
             md_str("air.read_write"), md_str("air.address_space"), m_i1,
             md_str("air.arg_type_name"), md_str("float"), md_str("air.arg_name"), md_str("out_buf")
         });
+        const char *arg1_kind = add_simd_arg ? "air.threads_per_simdgroup"
+                                             : (add_quad_arg ? "air.thread_index_in_quadgroup"
+                                                             : "air.thread_position_in_grid");
         const uint32_t m_arg1 = md_node({
-            m_i1, md_str(add_simd_arg ? "air.threads_per_simdgroup" : "air.thread_position_in_grid"),
+            m_i1, md_str(arg1_kind),
             md_str("air.arg_type_name"), md_str("uint"), md_str("air.arg_name"), md_str("tid")
         });
         const uint32_t m_outs = md_node({});
@@ -694,6 +698,19 @@ void test_bitcode_and_metadata_extraction() {
         assert(parse_air_metadata(mod, err));
         assert(mod.entries.size() == 1u);
         assert(mod.entries[0].requires_simdgroup_32);
+    }
+
+    // 5. Compute kernel with quad-only arg -> uses_simdgroup == true, requires_simdgroup_32 == false (Wave64 eligible)
+    {
+        auto bc = build_synthetic_air_bitcode(false, false, false, false, 12u, 4u, 3u, true);
+        AirModule mod;
+        std::string err;
+        assert(parse_air_bitcode(bc.data(), bc.size(), mod, err));
+        assert(parse_air_metadata(mod, err));
+        assert(mod.entries.size() == 1u);
+        assert(mod.entries[0].inputs[1].kind == AirArgKind::ThreadIndexInQuadgroup);
+        assert(mod.entries[0].uses_simdgroup);
+        assert(!mod.entries[0].requires_simdgroup_32);
     }
 
     std::printf("[PASS] test_bitcode_and_metadata_extraction\n");
