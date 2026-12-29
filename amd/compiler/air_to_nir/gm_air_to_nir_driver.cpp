@@ -1089,8 +1089,17 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
             return 5u;
         };
 
+        struct SharedReachInfo {
+            std::vector<const nir_intrinsic_instr *> writes;
+            bool atomic_reaches = false;
+        };
         struct ProvState {
-            uint32_t raw_shared_prov = 0u;
+            std::unordered_map<const nir_intrinsic_instr *, SharedReachInfo> load_shared_reach;
+            std::unordered_map<const nir_intrinsic_instr *, uint32_t> shared_write_prov;
+            std::unordered_map<const nir_intrinsic_instr *, uint32_t> shared_write_bad_tag;
+            uint32_t untyped_shared_prov = 0u;
+            uint32_t untyped_shared_bad_tag = 0u;
+            bool any_shared_atomic = false;
             std::unordered_map<const nir_variable *, uint32_t> var_prov;
             std::unordered_set<const nir_variable *> var_has_dyn_store;
             std::unordered_map<VarSlotKey, uint32_t, VarSlotKeyHash> slot_prov;
@@ -1128,10 +1137,25 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                     res = kProvZero;
                 } else if (ins->type == nir_instr_type_load_const) {
                     auto *lc = nir_instr_as_load_const(ins);
-                    bool all_zero = (lc->def.bit_size == 32u);
+                    const unsigned bs = lc->def.bit_size;
+                    bool all_zero = (bs == 8u || bs == 16u || bs == 32u || bs == 64u);
                     for (unsigned c = 0u; c < lc->def.num_components && all_zero; ++c) {
-                        const uint32_t u = lc->value[c].u32;
-                        if (u != 0x00000000u && u != 0x80000000u) all_zero = false;
+                        if (bs == 32u) {
+                            const uint32_t u = lc->value[c].u32;
+                            if (u != 0x00000000u && u != 0x80000000u) all_zero = false;
+                        } else if (bs == 64u) {
+                            const uint64_t u = lc->value[c].u64;
+                            const uint32_t lo = static_cast<uint32_t>(u & 0xffffffffull);
+                            const uint32_t hi = static_cast<uint32_t>(u >> 32u);
+                            if ((lo != 0x00000000u && lo != 0x80000000u) ||
+                                (hi != 0x00000000u && hi != 0x80000000u))
+                                all_zero = false;
+                        } else if (bs == 16u) {
+                            const uint16_t u = lc->value[c].u16;
+                            if (u != 0x0000u && u != 0x8000u) all_zero = false;
+                        } else {
+                            if (lc->value[c].u8 != 0u) all_zero = false;
+                        }
                     }
                     res = all_zero ? kProvZero : kProvBad;
                 } else if (ins->type == nir_instr_type_intrinsic) {
@@ -1155,13 +1179,36 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                             break;
                         }
                         case nir_intrinsic_load_shared: {
-                            if (in_fixpoint) {
-                                res = ps.raw_shared_prov;
-                            } else if ((ps.raw_shared_prov & kProvBad) == 0u &&
-                                       (ps.raw_shared_prov & (kProvSrc | kProvWt | kProvShared)) != 0u) {
-                                res = ps.raw_shared_prov | kProvShared;
+                            uint32_t sp = 0u;
+                            uint32_t sbtag = 0u;
+                            bool any_reach = false;
+                            bool atomic_reach = ps.any_shared_atomic;
+                            auto rit = ps.load_shared_reach.find(intr);
+                            if (rit != ps.load_shared_reach.end()) {
+                                atomic_reach = atomic_reach || rit->second.atomic_reaches;
+                                for (const nir_intrinsic_instr *sw : rit->second.writes) {
+                                    any_reach = true;
+                                    auto wit = ps.shared_write_prov.find(sw);
+                                    if (wit != ps.shared_write_prov.end()) sp |= wit->second;
+                                    if ((sp & kProvBad) != 0u && sbtag == 0u) {
+                                        auto bit = ps.shared_write_bad_tag.find(sw);
+                                        if (bit != ps.shared_write_bad_tag.end()) sbtag = bit->second;
+                                    }
+                                }
+                            }
+                            if (atomic_reach) {
+                                res = kProvBad;
+                            } else if (in_fixpoint) {
+                                res = ((sp & (kProvSrc | kProvWt | kProvShared)) != 0u) ? (sp | kProvShared) : sp;
+                                if ((res & kProvBad) != 0u && sbtag != 0u)
+                                    record_bad(ins, 0x8000u | (sbtag & 0x7fffu));
+                            } else if (any_reach && (sp & kProvBad) == 0u &&
+                                       (sp & (kProvSrc | kProvWt | kProvShared)) != 0u) {
+                                res = sp | kProvShared;
                             } else {
                                 res = kProvBad;
+                                if (sbtag != 0u)
+                                    record_bad(ins, 0x8000u | (sbtag & 0x7fffu));
                             }
                             break;
                         }
@@ -1186,10 +1233,13 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                         if (vit != ps.var_prov.end()) vp = vit->second;
                                     }
                                 } else if (nir_deref_mode_is(dr, nir_var_mem_shared)) {
-                                    vp = ps.raw_shared_prov;
+                                    vp = ps.any_shared_atomic ? kProvBad : ps.untyped_shared_prov;
                                 }
                                 if (in_fixpoint) {
-                                    res = vp;
+                                    res = (nir_deref_mode_is(dr, nir_var_mem_shared) &&
+                                           (vp & (kProvSrc | kProvWt | kProvShared)) != 0u)
+                                              ? (vp | kProvShared)
+                                              : vp;
                                 } else if (vp != 0u && (vp & kProvBad) == 0u) {
                                     res = nir_deref_mode_is(dr, nir_var_mem_shared) ? (vp | kProvShared) : vp;
                                 } else {
@@ -1199,6 +1249,8 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                         auto bit = ps.var_bad_tag.find(v);
                                         if (bit != ps.var_bad_tag.end() && bit->second != 0u)
                                             inner_tag = 0x8000u | (bit->second & 0x7fffu);
+                                    } else if (ps.untyped_shared_bad_tag != 0u) {
+                                        inner_tag = 0x8000u | (ps.untyped_shared_bad_tag & 0x7fffu);
                                     }
                                     record_bad(ins, inner_tag, deref_mode_code(dr->modes));
                                 }
@@ -1241,7 +1293,12 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                     auto *a = nir_instr_as_alu(ins);
                     visiting.insert(d);
                     if (a->op == nir_op_mov || a->op == nir_op_vec2 || a->op == nir_op_vec3 ||
-                        a->op == nir_op_vec4 || a->op == nir_op_vec8 || a->op == nir_op_vec16) {
+                        a->op == nir_op_vec4 || a->op == nir_op_vec8 || a->op == nir_op_vec16 ||
+                        a->op == nir_op_pack_64_2x32 || a->op == nir_op_pack_64_2x32_split ||
+                        a->op == nir_op_unpack_64_2x32 || a->op == nir_op_unpack_64_2x32_split_x ||
+                        a->op == nir_op_unpack_64_2x32_split_y || a->op == nir_op_pack_32_2x16 ||
+                        a->op == nir_op_pack_32_2x16_split || a->op == nir_op_unpack_32_2x16 ||
+                        a->op == nir_op_unpack_32_2x16_split_x || a->op == nir_op_unpack_32_2x16_split_y) {
                         res = 0u;
                         const unsigned nsrc = nir_op_infos[a->op].num_inputs;
                         for (unsigned i = 0u; i < nsrc; ++i) {
@@ -1269,13 +1326,44 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
         if (fmul_count > 1u) {
             ProvState ps;
             std::vector<const nir_intrinsic_instr *> mem_writes;
+            struct SharedWriteLoc {
+                const nir_intrinsic_instr *intr;
+                const nir_block *blk;
+                uint32_t ord;
+            };
+            struct SharedLoadLoc {
+                const nir_intrinsic_instr *intr;
+                const nir_block *blk;
+                uint32_t ord;
+            };
+            std::vector<SharedWriteLoc> shared_writes;
+            std::vector<SharedLoadLoc> shared_loads;
+            std::unordered_map<const nir_block *, std::vector<const nir_block *>> blk_preds;
+
             nir_foreach_function_impl (impl, b_.shader) {
                 nir_foreach_block (block, impl) {
+                    for (unsigned si = 0u; si < 2u; ++si) {
+                        if (block->successors[si])
+                            blk_preds[block->successors[si]].push_back(block);
+                    }
+                    uint32_t ord = 0u;
                     nir_foreach_instr (instr, block) {
+                        ++ord;
                         if (instr->type != nir_instr_type_intrinsic) continue;
                         auto *intr = nir_instr_as_intrinsic(instr);
-                        if (intr->intrinsic == nir_intrinsic_store_shared) {
+                        if (intr->intrinsic == nir_intrinsic_shared_atomic ||
+                            intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
+                            ps.any_shared_atomic = true;
+                        } else if (intr->intrinsic == nir_intrinsic_deref_atomic ||
+                                   intr->intrinsic == nir_intrinsic_deref_atomic_swap) {
+                            nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
+                            if (dr && nir_deref_mode_is(dr, nir_var_mem_shared))
+                                ps.any_shared_atomic = true;
+                        } else if (intr->intrinsic == nir_intrinsic_load_shared) {
+                            shared_loads.push_back({intr, block, ord});
+                        } else if (intr->intrinsic == nir_intrinsic_store_shared) {
                             mem_writes.push_back(intr);
+                            shared_writes.push_back({intr, block, ord});
                         } else if (intr->intrinsic == nir_intrinsic_store_deref ||
                                    intr->intrinsic == nir_intrinsic_copy_deref) {
                             nir_deref_instr *dr = nir_src_as_deref(intr->src[0]);
@@ -1284,21 +1372,79 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                                   nir_var_mem_shared | nir_var_function_temp |
                                                   nir_var_shader_temp))) {
                                 mem_writes.push_back(intr);
+                                if (intr->intrinsic == nir_intrinsic_store_deref &&
+                                    !nir_deref_instr_get_variable(dr) &&
+                                    nir_deref_mode_is(dr, nir_var_mem_shared)) {
+                                    shared_writes.push_back({intr, block, ord});
+                                }
                             }
                         }
                     }
                 }
             }
-            /* Joint bounded fixpoint over shared, function_temp, and shader_temp variables
+            /* Build sound CFG-reaching shared-write sets per load_shared so post-K-loop epilogue
+             * LDS reuse (e.g. staging acc/bias/res after the K-loop) cannot falsely taint K-loop
+             * load_shared, while any prologue or in-loop dirty store_shared still fails closed. */
+            if (!shared_loads.empty()) {
+                std::unordered_map<const nir_block *, std::unordered_set<const nir_block *>> reach_cache;
+                auto get_reaching_blocks = [&](const nir_block *dst) -> const std::unordered_set<const nir_block *> & {
+                    auto it = reach_cache.find(dst);
+                    if (it != reach_cache.end()) return it->second;
+                    auto &visited = reach_cache[dst];
+                    std::vector<const nir_block *> wl;
+                    auto pit = blk_preds.find(dst);
+                    if (pit != blk_preds.end()) {
+                        for (const nir_block *p : pit->second) {
+                            if (visited.insert(p).second) wl.push_back(p);
+                        }
+                    }
+                    while (!wl.empty()) {
+                        const nir_block *cur = wl.back();
+                        wl.pop_back();
+                        auto cpit = blk_preds.find(cur);
+                        if (cpit == blk_preds.end()) continue;
+                        for (const nir_block *p : cpit->second) {
+                            if (visited.insert(p).second) wl.push_back(p);
+                        }
+                    }
+                    return visited;
+                };
+                for (const auto &ld : shared_loads) {
+                    const auto &rblks = get_reaching_blocks(ld.blk);
+                    const bool in_cycle = (rblks.count(ld.blk) != 0u);
+                    SharedReachInfo info;
+                    info.atomic_reaches = ps.any_shared_atomic;
+                    for (const auto &sw : shared_writes) {
+                        const bool reaches = (sw.blk != ld.blk)
+                                                 ? (rblks.count(sw.blk) != 0u)
+                                                 : (sw.ord < ld.ord || in_cycle);
+                        if (reaches) info.writes.push_back(sw.intr);
+                    }
+                    ps.load_shared_reach[ld.intr] = std::move(info);
+                }
+            }
+            /* Joint bounded fixpoint over raw shared, shared vars, function_temp, and shader_temp
              * (bottom = 0u during iteration so cross-var / out-of-order stores never falsely taint). */
             for (int iter = 0; iter < 6 && !mem_writes.empty(); ++iter) {
                 bool changed = false;
                 for (const nir_intrinsic_instr *st : mem_writes) {
                     if (st->intrinsic == nir_intrinsic_store_shared) {
-                        const uint32_t vp = eval_prov(st->src[0].ssa, ps, true);
-                        if ((ps.raw_shared_prov | vp) != ps.raw_shared_prov) {
-                            ps.raw_shared_prov |= vp;
+                        uint32_t btag = 0u;
+                        const uint32_t vp = eval_prov(st->src[0].ssa, ps, true, &btag);
+                        uint32_t &wc = ps.shared_write_prov[st];
+                        if ((wc | vp) != wc) {
+                            wc |= vp;
                             changed = true;
+                        }
+                        if ((vp & kProvBad) != 0u && btag != 0u && ps.shared_write_bad_tag[st] == 0u) {
+                            ps.shared_write_bad_tag[st] = btag;
+                        }
+                        if ((ps.untyped_shared_prov | vp) != ps.untyped_shared_prov) {
+                            ps.untyped_shared_prov |= vp;
+                            changed = true;
+                        }
+                        if ((vp & kProvBad) != 0u && btag != 0u && ps.untyped_shared_bad_tag == 0u) {
+                            ps.untyped_shared_bad_tag = btag;
                         }
                     } else if (st->intrinsic == nir_intrinsic_store_deref) {
                         nir_deref_instr *dr = nir_src_as_deref(st->src[0]);
@@ -1320,9 +1466,17 @@ void AirToNirLowerer::prove_mps_conv2d_nhwc() {
                                 ps.var_bad_tag[v] = btag;
                             }
                         } else if (dr && nir_deref_mode_is(dr, nir_var_mem_shared)) {
-                            if ((ps.raw_shared_prov | vp) != ps.raw_shared_prov) {
-                                ps.raw_shared_prov |= vp;
+                            uint32_t &wc = ps.shared_write_prov[st];
+                            if ((wc | vp) != wc) { wc |= vp; changed = true; }
+                            if ((vp & kProvBad) != 0u && btag != 0u && ps.shared_write_bad_tag[st] == 0u) {
+                                ps.shared_write_bad_tag[st] = btag;
+                            }
+                            if ((ps.untyped_shared_prov | vp) != ps.untyped_shared_prov) {
+                                ps.untyped_shared_prov |= vp;
                                 changed = true;
+                            }
+                            if ((vp & kProvBad) != 0u && btag != 0u && ps.untyped_shared_bad_tag == 0u) {
+                                ps.untyped_shared_bad_tag = btag;
                             }
                         }
                     } else if (st->intrinsic == nir_intrinsic_copy_deref) {

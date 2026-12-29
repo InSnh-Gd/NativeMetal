@@ -2505,6 +2505,7 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
    AirType t_arr4f32; t_arr4f32.kind = TypeKind::Array; t_arr4f32.elem_type = 2; t_arr4f32.count = 4; add_ty(t_arr4f32);
    AirType t_parr4f32_p; t_parr4f32_p.kind = TypeKind::Pointer; t_parr4f32_p.elem_type = 18; t_parr4f32_p.addr_space = 0; add_ty(t_parr4f32_p);
    AirType t_pf32_p; t_pf32_p.kind = TypeKind::Pointer; t_pf32_p.elem_type = 2; t_pf32_p.addr_space = 0; add_ty(t_pf32_p);
+   AirType t_pf32_tg; t_pf32_tg.kind = TypeKind::Pointer; t_pf32_tg.elem_type = 2; t_pf32_tg.addr_space = 3; add_ty(t_pf32_tg);
    mod.precompute_type_layouts();
 
    auto add_decl = [&](const char *name, uint32_t fnty) -> uint32_t {
@@ -2568,6 +2569,9 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
                                : 0u;
    const uint32_t v_src = add_arg(AirArgKind::Buffer, 29u, data_ptr_ty, 1u, 1u);
    const uint32_t v_wt  = add_arg(AirArgKind::Buffer, 28u, data_ptr_ty, 1u, 1u);
+   const uint32_t v_tg  = (tc.extra_mode >= 11u && tc.extra_mode <= 13u)
+                              ? add_arg(AirArgKind::Buffer, 0u, 21u, 3u, 0u)
+                              : 0u;
    const uint32_t v_b26 = add_arg(AirArgKind::Buffer, 26u, 5u, 2u, 1u);
    uint32_t v_out = 0u, v_b23 = 0u, v_bias = 0u, v_res = 0u;
    if (tc.sig_kind == 1) {
@@ -2852,6 +2856,94 @@ run_mps_prover_case(const nir_shader_compiler_options &nir_opts, const MpsProver
       const uint32_t p1 = emit(std::move(m1));
       AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = 2; fa.opcode = 0; fa.operands = {p0, p1};
       val = emit(std::move(fa));
+   } else if ((tc.extra_mode >= 11u && tc.extra_mode <= 13u) && !tc.bad_fp16 && v_tg != 0u) {
+      /* Raw threadgroup (store_shared/load_shared) <-> function_temp joint fixpoint + CFG reachability:
+       * extra_mode==11: src/wt -> temp -> store_shared -> load_shared -> temp -> 2x fmul + post-dot
+       *                 epilogue store_shared(acc) reuse -> must PROVE.
+       * extra_mode==12: bias -> temp -> store_shared -> load_shared -> temp -> 2x fmul -> must REJECT.
+       * extra_mode==13: uninitialized load_shared (no reaching store_shared) -> temp -> 2x fmul -> must REJECT. */
+      const uint32_t idx1 = emit_iadd(acc_idx, add_ci32(1u));
+      const uint32_t sv1 = load_data(v_src, idx1, data_ptr_ty, data_val_ty);
+      const uint32_t wv1 = load_data(v_wt, idx1, data_ptr_ty, data_val_ty);
+      AirInst mask_i; mask_i.kind = InstKind::BinOp; mask_i.type_id = 1; mask_i.opcode = 10; /* AND */
+      mask_i.operands = {acc_idx, add_ci32(3u)};
+      const uint32_t dyn_i = emit(std::move(mask_i));
+      AirInst dyn_i1_op; dyn_i1_op.kind = InstKind::BinOp; dyn_i1_op.type_id = 1; dyn_i1_op.opcode = 12; /* XOR */
+      dyn_i1_op.operands = {dyn_i, add_ci32(1u)};
+      const uint32_t dyn_i1 = emit(std::move(dyn_i1_op));
+
+      auto make_alloca = [&]() -> uint32_t {
+         AirInst al; al.kind = InstKind::Alloca; al.type_id = 19; al.aux_type_id = 18;
+         al.alignment = 4; al.operands = {add_ci32(1u)};
+         return emit(std::move(al));
+      };
+      auto arr_store = [&](uint32_t arr, uint32_t idx, uint32_t v) {
+         AirInst g; g.kind = InstKind::Gep; g.type_id = 20; g.aux_type_id = 18;
+         g.operands = {arr, add_ci32(0u), idx};
+         const uint32_t ep_p = emit(std::move(g));
+         AirInst st_i; st_i.kind = InstKind::Store; st_i.type_id = 0; st_i.alignment = 4;
+         st_i.operands = {ep_p, v};
+         emit(std::move(st_i));
+      };
+      auto arr_load = [&](uint32_t arr, uint32_t idx) -> uint32_t {
+         AirInst g; g.kind = InstKind::Gep; g.type_id = 20; g.aux_type_id = 18;
+         g.operands = {arr, add_ci32(0u), idx};
+         const uint32_t ep_p = emit(std::move(g));
+         AirInst ld_i; ld_i.kind = InstKind::Load; ld_i.type_id = 2; ld_i.alignment = 4;
+         ld_i.operands = {ep_p};
+         return emit(std::move(ld_i));
+      };
+      auto tg_store = [&](uint32_t idx, uint32_t v) {
+         AirInst g; g.kind = InstKind::Gep; g.type_id = 21; g.aux_type_id = 2;
+         g.operands = {v_tg, idx};
+         const uint32_t tp = emit(std::move(g));
+         AirInst st_i; st_i.kind = InstKind::Store; st_i.type_id = 0; st_i.alignment = 4;
+         st_i.operands = {tp, v};
+         emit(std::move(st_i));
+      };
+      auto tg_load = [&](uint32_t idx) -> uint32_t {
+         AirInst g; g.kind = InstKind::Gep; g.type_id = 21; g.aux_type_id = 2;
+         g.operands = {v_tg, idx};
+         const uint32_t tp = emit(std::move(g));
+         AirInst ld_i; ld_i.kind = InstKind::Load; ld_i.type_id = 2; ld_i.alignment = 4;
+         ld_i.operands = {tp};
+         return emit(std::move(ld_i));
+      };
+
+      if (tc.extra_mode != 13u) {
+         const uint32_t in_a = make_alloca();
+         const uint32_t in_b = make_alloca();
+         arr_store(in_a, add_ci32(0u), sv);
+         arr_store(in_a, add_ci32(1u), sv1);
+         const uint32_t w0_v = (tc.extra_mode == 12u && v_bias != 0u)
+                                   ? load_data(v_bias, acc_idx, 4u, 2u)
+                                   : wv;
+         arr_store(in_b, add_ci32(0u), w0_v);
+         arr_store(in_b, add_ci32(1u), wv1);
+         tg_store(dyn_i, arr_load(in_a, dyn_i));
+         tg_store(emit_iadd(dyn_i, add_ci32(4u)), arr_load(in_b, dyn_i));
+      }
+      const uint32_t frag_a = make_alloca();
+      const uint32_t frag_b = make_alloca();
+      arr_store(frag_a, add_ci32(0u), tg_load(dyn_i));
+      arr_store(frag_a, add_ci32(1u), tg_load(dyn_i1));
+      arr_store(frag_b, add_ci32(0u), tg_load(emit_iadd(dyn_i, add_ci32(4u))));
+      arr_store(frag_b, add_ci32(1u), tg_load(emit_iadd(dyn_i1, add_ci32(4u))));
+      const uint32_t ts0 = arr_load(frag_a, dyn_i);
+      const uint32_t tw0 = arr_load(frag_b, dyn_i);
+      const uint32_t ts1 = arr_load(frag_a, dyn_i1);
+      const uint32_t tw1 = arr_load(frag_b, dyn_i1);
+      AirInst m0; m0.kind = InstKind::BinOp; m0.type_id = 2; m0.opcode = 2; m0.operands = {ts0, tw0};
+      const uint32_t p0 = emit(std::move(m0));
+      AirInst m1; m1.kind = InstKind::BinOp; m1.type_id = 2; m1.opcode = 2; m1.operands = {ts1, tw1};
+      const uint32_t p1 = emit(std::move(m1));
+      AirInst fa; fa.kind = InstKind::BinOp; fa.type_id = 2; fa.opcode = 0; fa.operands = {p0, p1};
+      val = emit(std::move(fa));
+      if (tc.extra_mode == 11u) {
+         /* Post-dot epilogue LDS reuse: store accumulated result to threadgroup memory after dot. */
+         tg_store(emit_iadd(dyn_i, add_ci32(8u)), val);
+         val = tg_load(emit_iadd(dyn_i, add_ci32(8u)));
+      }
    } else {
       AirInst fmul; fmul.kind = InstKind::BinOp; fmul.type_id = data_val_ty; fmul.opcode = 2; /* FMul */
       fmul.operands = {sv, wv};
@@ -2987,6 +3079,7 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
        {"sig_b_1x1_with_kw_wsk",  kRaw,       2, 1, 1, false, 5, true,  false, false, false, false, false, false, true,  false, true,  6, true},
        {"sig_b_alloca_temp_2xfm", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  7, true},
        {"sig_b_alloca_chain_2xf", kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true,  9, true},
+       {"sig_b_raw_shared_temp",  kRaw,       2, 2, 3, true,  5, true,  false, false, false, false, false, false, true,  false, true, 11, true},
        /* Negative fail-closed cases */
        {"neg_wrong_name",         "other_conv2d", 1, 1, 0, false, 5, true,  false, false, false, false, false, false, false, false, false, 0, false},
        {"neg_no_simd32",          kRaw,       1, 1, 0, false, 5, false, false, false, false, false, false, false, false, false, false, 0, false},
@@ -3000,12 +3093,14 @@ test_mps_conv2d_zero_spirv_prover(const nir_shader_compiler_options &nir_opts, c
        {"neg_epilogue_se_res_mul",kRaw,       3, 2, 4, false, 5, true,  false, false, false, false, false, false, false, false, false, 5, false},
        {"neg_alloca_temp_bias_m", kRaw,       2, 2, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true,  8, false},
        {"neg_alloca_chain_bias",  kRaw,       2, 2, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true, 10, false},
+       {"neg_raw_shared_bias",    kRaw,       2, 2, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true, 12, false},
+       {"neg_raw_shared_uninit",  kRaw,       2, 2, 1, true,  5, true,  false, false, false, false, false, false, true,  false, true, 13, false},
    };
    for (const auto &tc : cases) {
       if (run_mps_prover_case(nir_opts, tc) != 0)
          return 1;
    }
-   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (20 positive + 12 negative cases)\n", target_name);
+   std::printf("PASS(%s): mps_conv2d_zero_spirv_prover (21 positive + 14 negative cases)\n", target_name);
    return 0;
 }
 
