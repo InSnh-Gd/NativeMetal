@@ -30,7 +30,9 @@ void TensorOpsLowering::raw_lines(const Operand &o, bool left, uint32_t cross_bl
             for (unsigned half = 0; half < 2; ++half)
                 values[half * 8 + e] = _nir_build_shuffle(&b, held, nir_iadd_imm(&b, row, half * 16));
         } else {
-            nir_def *other = nir_masked_swizzle_amd(&b, held, .swizzle_mask = 0x1f | (16 << 10), .fetch_inactive = 1);
+            nir_def *other = (l.compiler_opts().matrix_policy == GM_MATRIX_AMD_WMMA_16X16_W32)
+                ? nir_masked_swizzle_amd(&b, held, .swizzle_mask = 0x1f | (16 << 10), .fetch_inactive = 1)
+                : _nir_build_shuffle(&b, held, nir_ixor_imm(&b, lane, 16));
             values[e] = nir_bcsel(&b, nir_ieq_imm(&b, upper, 0), held, other);
             values[8 + e] = nir_bcsel(&b, nir_ieq_imm(&b, upper, 0), other, held);
         }
@@ -132,8 +134,14 @@ void TensorOpsLowering::accumulate_lines(const Operand &left, const Operand &rig
                 continue;
             }
             pick(b, raw_a[i / 8], k, count, x[i]);
-            for (unsigned e = 0; e < count; ++e)
-                x[i][e] = nir_masked_swizzle_amd(&b, x[i][e], .swizzle_mask = 0x10 | ((i % 8) << 10), .fetch_inactive = 1);
+            nir_def *bcast_idx = (l.compiler_opts().matrix_policy == GM_MATRIX_AMD_WMMA_16X16_W32)
+                ? nullptr
+                : nir_ior_imm(&b, nir_iand_imm(&b, nir_load_subgroup_invocation(&b), 0x10), i % 8);
+            for (unsigned e = 0; e < count; ++e) {
+                x[i][e] = bcast_idx
+                    ? _nir_build_shuffle(&b, x[i][e], bcast_idx)
+                    : nir_masked_swizzle_amd(&b, x[i][e], .swizzle_mask = 0x10 | ((i % 8) << 10), .fetch_inactive = 1);
+            }
         }
         for (uint32_t j = 0; j < cols; ++j) {
             if (right.raw) pick(b, raw_c[j], k, count, y[j]);

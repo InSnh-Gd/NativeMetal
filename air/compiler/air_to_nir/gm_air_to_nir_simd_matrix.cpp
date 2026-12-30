@@ -66,8 +66,16 @@ nir_def *from_words(nir_builder &b, nir_def *const *words, unsigned bits) {
     return nir_unpack_bits(&b, nir_u2u16(&b, words[0]), 8);
 }
 
+bool use_amd_lane_ops();
+
 // Every thread reads thread (own & keep) | base of its half of the simdgroup.
 nir_def *permute(nir_builder &b, nir_def *word, unsigned keep, unsigned base) {
+    if (!use_amd_lane_ops()) {
+        nir_def *own = nir_load_subgroup_invocation(&b);
+        nir_def *half_base = nir_iand_imm(&b, own, 16);
+        nir_def *intra = nir_ior_imm(&b, nir_iand_imm(&b, own, keep), base);
+        return _nir_build_shuffle(&b, word, nir_ior(&b, half_base, intra));
+    }
     uint32_t select[2] = {0, 0};
     for (unsigned i = 0; i < 16; ++i) select[i / 8] |= ((i & keep) | base) << (i % 8 * 4);
     return nir_lane_permute_16_amd(&b, word, nir_imm_int(&b, static_cast<int>(select[0])),
@@ -76,6 +84,16 @@ nir_def *permute(nir_builder &b, nir_def *word, unsigned keep, unsigned base) {
 
 // General 16-lane intra-half permute (single v_permlane16_b32 on GFX12).
 nir_def *lane_permute(nir_builder &b, nir_def *word, const uint8_t sel[16]) {
+    if (!use_amd_lane_ops()) {
+        nir_def *own = nir_load_subgroup_invocation(&b);
+        nir_def *half_base = nir_iand_imm(&b, own, 16);
+        nir_def *lo = nir_iand_imm(&b, own, 15);
+        nir_def *mapped = nir_imm_int(&b, sel[0] & 15u);
+        for (unsigned i = 1; i < 16; ++i) {
+            mapped = nir_bcsel(&b, nir_ieq_imm(&b, lo, i), nir_imm_int(&b, sel[i] & 15u), mapped);
+        }
+        return _nir_build_shuffle(&b, word, nir_ior(&b, half_base, mapped));
+    }
     uint32_t select[2] = {0, 0};
     for (unsigned i = 0; i < 16; ++i) select[i / 8] |= uint32_t(sel[i] & 15u) << ((i % 8) * 4);
     return nir_lane_permute_16_amd(&b, word, nir_imm_int(&b, static_cast<int>(select[0])),
@@ -84,6 +102,10 @@ nir_def *lane_permute(nir_builder &b, nir_def *word, const uint8_t sel[16]) {
 
 // Lane XOR swizzle within wave32 (single DPP/v_permlanex16_b32 on GFX12 for xor_mask < 32).
 nir_def *swap_lanes(nir_builder &b, nir_def *word, unsigned xor_mask) {
+    if (!use_amd_lane_ops()) {
+        nir_def *own = nir_load_subgroup_invocation(&b);
+        return _nir_build_shuffle(&b, word, nir_ixor_imm(&b, own, xor_mask));
+    }
     return nir_masked_swizzle_amd(&b, word, .swizzle_mask = 0x1fu | (xor_mask << 10), .fetch_inactive = 1);
 }
 
@@ -191,10 +213,14 @@ struct CachedCmat {
 struct SimdShaderState {
     const nir_shader *shader = nullptr;
     const nir_function_impl *impl = nullptr;
+    GmAirMatrixTargetPolicy policy = GM_MATRIX_AMD_WMMA_16X16_W32;
+    uint32_t intel_exec_size = 16u;
     std::unordered_map<const nir_def *, SimdLoadProv> loads;
     std::unordered_map<CmatCacheKey, CachedCmat, CmatCacheHash> cmat_cache;
 
-    void bind(const nir_builder &b) {
+    void bind(const nir_builder &b, const GmAirCompilerOptions &opts) {
+        policy = opts.matrix_policy;
+        intel_exec_size = (opts.intel_dpas_exec_size == 8u) ? 8u : 16u;
         if (shader != b.shader || impl != b.impl) {
             shader = b.shader;
             impl = b.impl;
@@ -205,6 +231,10 @@ struct SimdShaderState {
 };
 
 thread_local SimdShaderState g_simd_state;
+
+bool use_amd_lane_ops() {
+    return g_simd_state.policy == GM_MATRIX_AMD_WMMA_16X16_W32;
+}
 
 // Conservative check that an instruction cannot write memory, synchronize, or trap.
 bool instr_is_memory_read_only(const nir_instr *ins) {
@@ -378,11 +408,118 @@ void store_cmat_elems(nir_builder &b, nir_def *matrix, nir_def *const elems[8], 
         nir_cmat_insert(&b, matrix, elems[i], matrix, nir_imm_int(&b, static_cast<int>(i)));
 }
 
+nir_def *shuffle_scalar_bits(nir_builder &b, nir_def *val, nir_def *idx, unsigned bits) {
+    nir_def *w = (bits == 32) ? val : nir_u2u32(&b, val);
+    nir_def *s = _nir_build_shuffle(&b, w, idx);
+    if (bits == 16) return nir_u2u16(&b, s);
+    if (bits == 8) return nir_u2u8(&b, s);
+    return s;
+}
+
+nir_def *fetch_cmat_lane_at_intel(nir_builder &b, nir_def *lane_val, nir_def *r_expr,
+                                  nir_def *c_expr, nir_def *in_tile, unsigned bits) {
+    nir_def *r_clamped = nir_iand_imm(&b, r_expr, 7);
+    nir_def *c_clamped = nir_iand_imm(&b, c_expr, 7);
+    nir_def *src_idx = nir_ior(&b,
+        nir_ior(&b, nir_ishl_imm(&b, nir_ushr_imm(&b, r_clamped, 2), 4),
+                    nir_ishl_imm(&b, nir_ushr_imm(&b, c_clamped, 2), 3)),
+        nir_ior(&b, nir_ishl_imm(&b, nir_iand_imm(&b, r_clamped, 3), 1),
+                    nir_iand_imm(&b, nir_ushr_imm(&b, c_clamped, 1), 1)));
+    nir_def *ch0 = shuffle_scalar_bits(b, nir_channel(&b, lane_val, 0), src_idx, bits);
+    nir_def *ch1 = shuffle_scalar_bits(b, nir_channel(&b, lane_val, 1), src_idx, bits);
+    nir_def *odd_c = nir_ine_imm(&b, nir_iand_imm(&b, c_clamped, 1), 0);
+    nir_def *picked = nir_bcsel(&b, odd_c, ch1, ch0);
+    return nir_bcsel(&b, in_tile, picked, nir_imm_zero(&b, 1, bits));
+}
+
+nir_def *readback_cmat_to_lane_intel_dpas(nir_builder &b, nir_variable *var, enum glsl_base_type elem) {
+    const unsigned bits = elem_bytes(elem) * 8u;
+    const unsigned pf = 32u / bits;
+    const unsigned n_cols = g_simd_state.intel_exec_size;
+    const unsigned cols_dw = n_cols / pf;
+    const unsigned rows_per_comp = 32u / cols_dw;
+    const unsigned total_elems = (8u * n_cols) / 32u;
+    nir_def *matrix = &nir_build_deref_var(&b, var)->def;
+    nir_def *ext[8] = {};
+    for (unsigned idx = 0; idx < total_elems; ++idx) {
+        ext[idx] = nir_cmat_extract(&b, bits, matrix, nir_imm_int(&b, static_cast<int>(idx)));
+    }
+    nir_def *row = nullptr, *col = nullptr;
+    matrix_position(b, row, col);
+    nir_def *target_i = nir_udiv_imm(&b, row, rows_per_comp);
+    nir_def *row_rem = nir_umod_imm(&b, row, rows_per_comp);
+    nir_def *out_ch[2] = {};
+    for (unsigned ce = 0; ce < 2; ++ce) {
+        nir_def *c = nir_iadd_imm(&b, col, ce);
+        nir_def *dw_c = nir_udiv_imm(&b, c, pf);
+        nir_def *sub_p = nir_umod_imm(&b, c, pf);
+        nir_def *target_t = nir_iadd(&b, nir_imul_imm(&b, row_rem, cols_dw), dw_c);
+        nir_def *want_idx = nir_iadd(&b, nir_imul_imm(&b, target_i, pf), sub_p);
+        nir_def *acc = shuffle_scalar_bits(b, ext[0], target_t, bits);
+        for (unsigned idx = 1; idx < total_elems; ++idx) {
+            nir_def *cand = shuffle_scalar_bits(b, ext[idx], target_t, bits);
+            acc = nir_bcsel(&b, nir_ieq_imm(&b, want_idx, idx), cand, acc);
+        }
+        out_ch[ce] = acc;
+    }
+    return nir_vec2(&b, out_ch[0], out_ch[1]);
+}
+
+void materialize_lane_to_cmat_intel_dpas(nir_builder &b, nir_def *lane_val, nir_def *matrix,
+                                         enum glsl_cmat_use use, unsigned bits) {
+    const unsigned pf = 32u / bits;
+    const unsigned n_cols = g_simd_state.intel_exec_size;
+    nir_def *lane = nir_load_subgroup_invocation(&b);
+    nir_cmat_construct(&b, matrix, nir_imm_zero(&b, 1, bits));
+    if (use == GLSL_CMAT_USE_A) {
+        const unsigned total_elems = 2u * pf;
+        for (unsigned idx = 0; idx < total_elems; ++idx) {
+            const unsigned i = idx / pf;
+            const unsigned p = idx % pf;
+            nir_def *r_expr = nir_iadd_imm(&b, nir_ushr_imm(&b, lane, 3), 4u * i);
+            nir_def *c_expr = nir_iadd_imm(&b, nir_imul_imm(&b, nir_iand_imm(&b, lane, 7), pf), p);
+            nir_def *in_tile = nir_ult_imm(&b, c_expr, 8);
+            nir_def *val = fetch_cmat_lane_at_intel(b, lane_val, r_expr, c_expr, in_tile, bits);
+            nir_cmat_insert(&b, matrix, val, matrix, nir_imm_int(&b, static_cast<int>(idx)));
+        }
+        return;
+    }
+    if (use == GLSL_CMAT_USE_B) {
+        const unsigned num_comp = (8u * n_cols) / 32u;
+        const unsigned total_elems = num_comp * pf;
+        const unsigned r_shift = (n_cols == 16u) ? 4u : 3u;
+        const unsigned r_step = 32u / n_cols;
+        for (unsigned idx = 0; idx < total_elems; ++idx) {
+            const unsigned i = idx / pf;
+            const unsigned p = idx % pf;
+            nir_def *c_expr = nir_iand_imm(&b, lane, n_cols - 1u);
+            nir_def *r_dw = nir_iadd_imm(&b, nir_ushr_imm(&b, lane, r_shift), r_step * i);
+            nir_def *r_expr = nir_iadd_imm(&b, nir_imul_imm(&b, r_dw, pf), p);
+            nir_def *in_tile = nir_iand(&b, nir_ult_imm(&b, r_expr, 8), nir_ult_imm(&b, c_expr, 8));
+            nir_def *val = fetch_cmat_lane_at_intel(b, lane_val, r_expr, c_expr, in_tile, bits);
+            nir_cmat_insert(&b, matrix, val, matrix, nir_imm_int(&b, static_cast<int>(idx)));
+        }
+        return;
+    }
+    const unsigned cols_dw = n_cols / pf;
+    const unsigned rows_per_comp = 32u / cols_dw;
+    const unsigned total_elems = (8u * n_cols) / 32u;
+    for (unsigned idx = 0; idx < total_elems; ++idx) {
+        const unsigned i = idx / pf;
+        const unsigned p = idx % pf;
+        nir_def *r_expr = nir_iadd_imm(&b, nir_udiv_imm(&b, lane, cols_dw), rows_per_comp * i);
+        nir_def *c_expr = nir_iadd_imm(&b, nir_imul_imm(&b, nir_umod_imm(&b, lane, cols_dw), pf), p);
+        nir_def *in_tile = nir_ult_imm(&b, c_expr, 8);
+        nir_def *val = fetch_cmat_lane_at_intel(b, lane_val, r_expr, c_expr, in_tile, bits);
+        nir_cmat_insert(&b, matrix, val, matrix, nir_imm_int(&b, static_cast<int>(idx)));
+    }
+}
+
 // Pure register-only readback from GFX12 Wave32 16x16 USE_ACCUMULATOR nir_cmat to 8x8 cmat_lane (vec2).
-// In USE_ACCUMULATOR: lane c in 0..7, extract(r) = D[r][c] for r in 0..7.
-// In cmat_lane: lane L in 0..31 holds (D[row(L)][col(L)], D[row(L)][col(L)+1]), where
-//   row(L) = 4*(L>>4) + ((L>>1)&3), col(L) = ((L&8)>>1) | ((L&1)<<1).
 nir_def *readback_cmat_to_lane(nir_builder &b, nir_variable *var, enum glsl_base_type elem) {
+    if (g_simd_state.policy == GM_MATRIX_INTEL_DPAS_SX8) {
+        return readback_cmat_to_lane_intel_dpas(b, var, elem);
+    }
     const unsigned bits = elem_bytes(elem) * 8u;
     nir_def *matrix = &nir_build_deref_var(&b, var)->def;
     nir_def *e[8];
@@ -448,9 +585,13 @@ nir_def *readback_cmat_to_lane(nir_builder &b, nir_variable *var, enum glsl_base
     return nir_vec2(&b, out0, out1);
 }
 
-// Pure register-only materialization from 8x8 cmat_lane (vec2) into GFX12 Wave32 16x16 nir_cmat.
+// Pure register-only materialization from 8x8 cmat_lane (vec2) into Wave32/SIMD32 nir_cmat.
 void materialize_lane_to_cmat(nir_builder &b, nir_def *lane_val, nir_def *matrix,
                               enum glsl_cmat_use use, unsigned bits) {
+    if (g_simd_state.policy == GM_MATRIX_INTEL_DPAS_SX8) {
+        materialize_lane_to_cmat_intel_dpas(b, lane_val, matrix, use, bits);
+        return;
+    }
     nir_def *words[2];
     const unsigned count = to_words(b, lane_val, words);
     nir_def *lane = nir_load_subgroup_invocation(&b);
@@ -669,6 +810,19 @@ bool AirToNirLowerer::simd_matrix_call(const AirFunction &callee, enum glsl_base
         (type.fields.size() > 2 && !simd_matrix_elem(type.fields[2], c)))
         return true;
     const shader_info &info = b_.shader->info;
+    if (compiler_opts_.matrix_policy == GM_MATRIX_FMA_SCALAR) {
+        hardware = false;
+        return true;
+    }
+    if (compiler_opts_.matrix_policy == GM_MATRIX_INTEL_DPAS_SX8) {
+        const bool fp16_acc_ok = (compiler_opts_.intel_dpas_exec_size >= 16u);
+        const bool bf16_ok = compiler_opts_.intel_dpas_has_bf16;
+        hardware = a == b && c == elem && info.stage == MESA_SHADER_COMPUTE &&
+                   ((a == GLSL_TYPE_FLOAT16 && (elem == GLSL_TYPE_FLOAT || (fp16_acc_ok && elem == GLSL_TYPE_FLOAT16))) ||
+                    (bf16_ok && a == GLSL_TYPE_BFLOAT16 && (elem == GLSL_TYPE_FLOAT || (fp16_acc_ok && elem == GLSL_TYPE_BFLOAT16))) ||
+                    (a == GLSL_TYPE_INT8 && elem == GLSL_TYPE_INT));
+        return true;
+    }
     // Zero-LDS VGPR materialization removes the old 256-thread / fixed-workgroup staging cap.
     hardware = a == b && c == elem && info.stage == MESA_SHADER_COMPUTE &&
                ((a == GLSL_TYPE_FLOAT16 && (elem == GLSL_TYPE_FLOAT || elem == GLSL_TYPE_FLOAT16)) ||
@@ -679,16 +833,33 @@ bool AirToNirLowerer::simd_matrix_call(const AirFunction &callee, enum glsl_base
 
 nir_variable *AirToNirLowerer::create_cmat_accumulator(enum glsl_base_type elem, enum glsl_cmat_use use,
                                                        const char *label) {
+    g_simd_state.bind(b_, compiler_opts_);
     struct glsl_cmat_description desc{};
     desc.element_type = elem;
     desc.scope = SCOPE_SUBGROUP;
-    desc.rows = 16;
-    desc.cols = 16;
     desc.use = use;
+    if (compiler_opts_.matrix_policy == GM_MATRIX_INTEL_DPAS_SX8) {
+        const unsigned pf = 32u / (elem_bytes(elem) * 8u);
+        const unsigned n_cols = (compiler_opts_.intel_dpas_exec_size == 8u) ? 8u : 16u;
+        if (use == GLSL_CMAT_USE_A) {
+            desc.rows = 8;
+            desc.cols = 8u * pf;
+        } else if (use == GLSL_CMAT_USE_B) {
+            desc.rows = 8u * pf;
+            desc.cols = n_cols;
+        } else {
+            desc.rows = 8;
+            desc.cols = n_cols;
+        }
+    } else {
+        desc.rows = 16;
+        desc.cols = 16;
+    }
     return nir_local_variable_create(b_.impl, glsl_cmat_type(&desc), label);
 }
 
 nir_def *AirToNirLowerer::simd_matrix_lane(const AirVal &v) {
+    g_simd_state.bind(b_, compiler_opts_);
     if (v.cmat_lane) return v.cmat_lane;
     if (v.is_agg && v.agg.size() == 64 && v.agg[0].ssa && v.agg[1].ssa)
         return nir_vec2(&b_, v.agg[0].ssa, v.agg[1].ssa);
@@ -702,10 +873,10 @@ nir_def *AirToNirLowerer::simd_matrix_lane(const AirVal &v) {
 }
 
 nir_variable *AirToNirLowerer::simd_matrix_cmat(const AirVal &v, enum glsl_base_type elem, enum glsl_cmat_use use) {
-    g_simd_state.bind(b_);
+    g_simd_state.bind(b_, compiler_opts_);
     if (v.cmat_var && elem_storage_matches(v.cmat_elem, elem)) {
         if (use == GLSL_CMAT_USE_ACCUMULATOR) return v.cmat_var;
-        if (use == GLSL_CMAT_USE_B) {
+        if (use == GLSL_CMAT_USE_B && compiler_opts_.matrix_policy == GM_MATRIX_AMD_WMMA_16X16_W32) {
             // GFX12 USE_B and USE_ACCUMULATOR share the identical VGPR layout; mask lanes >= 8 to 0
             // in case the accumulator carried non-zero constant padding.
             nir_variable *var = create_cmat_accumulator(elem, use, "simd_matrix");
@@ -745,15 +916,17 @@ nir_variable *AirToNirLowerer::simd_matrix_cmat(const AirVal &v, enum glsl_base_
     const bool constant = eval_const_u64(lane, first, 0) && eval_const_u64(lane, second, 1);
     if (constant && first == second) {
         nir_def *val = nir_imm_intN_t(&b_, first, bits);
-        if (use == GLSL_CMAT_USE_ACCUMULATOR || !first) {
+        if ((use == GLSL_CMAT_USE_ACCUMULATOR && compiler_opts_.matrix_policy == GM_MATRIX_AMD_WMMA_16X16_W32) || !first) {
             nir_cmat_construct(&b_, matrix, val);
-        } else {
+        } else if (compiler_opts_.matrix_policy == GM_MATRIX_AMD_WMMA_16X16_W32) {
             nir_def *in8 = nir_ult_imm(&b_, nir_load_subgroup_invocation(&b_), 8);
             nir_cmat_construct(&b_, matrix, nir_bcsel(&b_, in8, val, nir_imm_zero(&b_, 1, bits)));
+        } else {
+            materialize_lane_to_cmat(b_, lane, matrix, use, bits);
         }
     } else {
         bool materialized = false;
-        if (v.cmat_lane) {
+        if (v.cmat_lane && compiler_opts_.matrix_policy == GM_MATRIX_AMD_WMMA_16X16_W32) {
             if (auto it = g_simd_state.loads.find(v.cmat_lane); it != g_simd_state.loads.end())
                 materialized = try_materialize_direct_load(b_, it->second, matrix, elem, use);
         }
@@ -805,7 +978,7 @@ nir_def *AirToNirLowerer::simd_matrix_product(const AirVal &a, const AirVal &b, 
 //   (pointer, origin <2 x i32>, row stride, transpose)
 nir_def *AirToNirLowerer::simd_matrix_memory(const std::vector<AirVal> &args, size_t pointer, nir_def *store,
                                              unsigned bits) {
-    g_simd_state.bind(b_);
+    g_simd_state.bind(b_, compiler_opts_);
     const PointerRef &p = args[pointer].ptr;
     nir_def *row, *col, *origin, *strides[2] = {nir_imm_int(&b_, 1), nir_imm_int(&b_, 8)};
     matrix_position(b_, row, col);
@@ -889,7 +1062,7 @@ nir_def *AirToNirLowerer::simd_matrix_memory(const std::vector<AirVal> &args, si
 
 bool AirToNirLowerer::lower_simd_matrix(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args,
                                         AirVal &out) {
-    g_simd_state.bind(b_);
+    g_simd_state.bind(b_, compiler_opts_);
     const std::string op = name.substr(sizeof("air.simdgroup_matrix_8x8_") - 1);
     const auto unsupported = [&] {
         return status_ == GM_AIR_OK && fail(GM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(simdgroup: " + name + ")");
@@ -948,6 +1121,11 @@ bool AirToNirLowerer::lower_simd_matrix(const std::string &name, const AirInst &
         in[2].cmat_elem = elem;
         in[2].cmat_lane = nir_imm_zero(&b_, 2, elem_bytes(elem) * 8);
     }
+    if (hardware && compiler_opts_.matrix_policy == GM_MATRIX_INTEL_DPAS_SX8 &&
+        elem == GLSL_TYPE_INT && in[0].cmat_is_signed != in[1].cmat_is_signed) {
+        // Intel DPAS requires homogeneous A/B signedness; mixed s8*u8 uses register dot-product.
+        hardware = false;
+    }
     if (!hardware) {
         nir_def *sum = simd_matrix_lane(in[2]);
         if (!sum) return unsupported();
@@ -959,21 +1137,30 @@ bool AirToNirLowerer::lower_simd_matrix(const std::string &name, const AirInst &
         return true;
     }
     info.cs.has_cooperative_matrix = true;
+    const bool intel_unsigned_i32 =
+        (compiler_opts_.matrix_policy == GM_MATRIX_INTEL_DPAS_SX8 &&
+         elem == GLSL_TYPE_INT && !in[0].cmat_is_signed);
+    const enum glsl_base_type acc_elem = intel_unsigned_i32 ? GLSL_TYPE_UINT : elem;
     nir_variable *vars[3];
     const enum glsl_cmat_use uses[3] = {GLSL_CMAT_USE_A, GLSL_CMAT_USE_B, GLSL_CMAT_USE_ACCUMULATOR};
     for (unsigned i = 0; i < 3; ++i) {
-        enum glsl_base_type mat_elem = in[i].cmat_elem;
+        enum glsl_base_type mat_elem = (i == 2) ? acc_elem : in[i].cmat_elem;
         if (mat_elem == GLSL_TYPE_INT8 && !in[i].cmat_is_signed) mat_elem = GLSL_TYPE_UINT8;
         vars[i] = simd_matrix_cmat(in[i], mat_elem, uses[i]);
         if (!vars[i]) return unsupported();
     }
     unsigned sign = 0;
     if (elem == GLSL_TYPE_INT) {
-        sign = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
-        if (in[0].cmat_is_signed) sign |= NIR_CMAT_A_SIGNED;
-        if (in[1].cmat_is_signed) sign |= NIR_CMAT_B_SIGNED;
+        if (intel_unsigned_i32) {
+            sign = 0u;
+        } else {
+            sign = NIR_CMAT_C_SIGNED | NIR_CMAT_RESULT_SIGNED;
+            if (in[0].cmat_is_signed) sign |= NIR_CMAT_A_SIGNED;
+            if (in[1].cmat_is_signed) sign |= NIR_CMAT_B_SIGNED;
+        }
     }
-    out.cmat_var = create_cmat_accumulator(elem, GLSL_CMAT_USE_ACCUMULATOR, "simd_matrix_product");
+    out.cmat_var = create_cmat_accumulator(acc_elem, GLSL_CMAT_USE_ACCUMULATOR, "simd_matrix_product");
+    out.cmat_elem = acc_elem;
     nir_cmat_muladd(&b_, &nir_build_deref_var(&b_, out.cmat_var)->def, &nir_build_deref_var(&b_, vars[0])->def,
                     &nir_build_deref_var(&b_, vars[1])->def, &nir_build_deref_var(&b_, vars[2])->def,
                     .saturate = false, .cmat_signed_mask = static_cast<nir_cmat_signed>(sign));

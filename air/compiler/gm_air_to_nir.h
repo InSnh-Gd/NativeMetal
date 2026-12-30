@@ -308,16 +308,43 @@ struct GmAirStitchGraphDef {
     std::unordered_map<std::string, GmAirLinkedFunctionTarget> functions;
 };
 
-// Backend-neutral compiler options driven by Mesa's ac_nir_set_options() for GFX12.
+// Backend-neutral ray-tracing indirect-call ABI constants (numerically 1:1 with
+// Mesa aco_nir_call_attribs.h so AMD callers remain bit-identical without
+// leaking backend headers into air/).
+enum GmAirRtCallAbi : uint32_t {
+    GM_RT_CALL_ABI_RECURSIVE = 0u,
+    GM_RT_CALL_ABI_TRAVERSAL = 1u,
+    GM_RT_CALL_ABI_AHIT_ISEC = 2u,
+};
+inline constexpr uint32_t kGmRtCallFuncAttribAbiMask = 0x7Fu;
+inline constexpr uint32_t kGmRtCallFuncAttribDivergent = (1u << 7);
+inline constexpr uint32_t kGmRtCallFuncAttribNoReturn = (2u << 7);
+inline constexpr uint32_t kGmRtCallParamAttribDiscardable = 0x1u;
+inline constexpr uint32_t kGmRtCallSysArgDivergentPc = 0u;
+inline constexpr uint32_t kGmRtCallSysArgUniformPc = 1u;
+inline constexpr uint32_t kGmRtCallSysArgCount = 2u;
+
+// Target cooperative-matrix lowering policy for simdgroup_matrix_8x8 and tensor products.
+enum GmAirMatrixTargetPolicy : uint8_t {
+    GM_MATRIX_AMD_WMMA_16X16_W32 = 0u, // AMD GFX12 Wave32 16x16 nir_cmat + lane_permute_16
+    GM_MATRIX_FMA_SCALAR = 1u,         // Cross-vendor SIMD32 nir_shuffle + FMA / int32 dot
+    GM_MATRIX_INTEL_DPAS_SX8 = 2u,     // Intel systolic DPAS Sx8 (N=8 on GFX125, N=16 on Xe2+)
+};
+
+// Backend-neutral compiler options populated by each backend bridge (AMD ACO or Intel brw/jay).
 struct GmAirCompilerOptions {
     const struct nir_shader_compiler_options *nir_options = nullptr;
-    uint32_t max_shared_memory_bytes = 65536u; // GFX12 64 KiB LDS per workgroup
-    uint32_t default_wave_size = 64u;          // GFX12 default compute wave size
+    uint32_t max_shared_memory_bytes = 65536u; // Max threadgroup / SLM bytes per workgroup
+    uint32_t default_wave_size = 64u;          // Default compute subgroup width when unconstrained
     uint32_t simdgroup_wave_size = 32u;        // Metal simdgroup contract (32 lanes)
     uint32_t tier2_desc_heap_count = 0u;       // Non-zero clamps Tier-2 gpuResourceID
     bool widen_io_to_32 = true;                // Safe 32-bit VS/FS I/O lowering
     bool widen_f16_derivs = true;              // Safe FP32 derivative evaluation
     uint64_t max_block_def_budget = 256000000ull;
+    GmAirMatrixTargetPolicy matrix_policy = GM_MATRIX_AMD_WMMA_16X16_W32;
+    uint32_t intel_dpas_exec_size = 16u;       // 8 on GFX125 (DG2/ARL-H), 16 on Xe2/Xe3
+    bool intel_dpas_has_bf16 = true;           // devinfo.has_bfloat16
+    bool use_amd_rt_intrinsics = true;         // false on Intel GFX125+ (emits standard nir_rq_*)
 };
 
 /* MTLStepFunction of a kernel's stage input; the values are Metal's. */

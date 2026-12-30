@@ -645,6 +645,7 @@ public:
           cur_func_constants_(&opts.func_constants) {}
 
     GmAirNirOutput run();
+    const GmAirCompilerOptions &compiler_opts() const noexcept { return compiler_opts_; }
 
 private:
     friend struct TensorOpsLowering;

@@ -7,10 +7,6 @@
 //   - Dual-strategy IFT/VFT dispatch (small inline switch vs large ACO native indirect call)
 #include "gm_air_to_nir_internal.h"
 
-#ifdef GM_AIR_HAS_MESA
-#include "aco_nir_call_attribs.h"
-#endif
-
 namespace gm::air {
 #ifdef GM_AIR_HAS_MESA
 namespace detail {
@@ -600,40 +596,42 @@ bool AirToNirLowerer::lower_rt_indirect_fn_call(const PointerRef &fp,
     }
 
     const uint32_t call_idx = rt_indirect_call_counter_++;
+    const char *callee_prefix = compiler_opts_.use_amd_rt_intrinsics
+        ? (is_ift ? "__gm_aco_ift_callee_" : "__gm_aco_vft_callee_")
+        : (is_ift ? "__gm_rt_ift_callee_" : "__gm_rt_vft_callee_");
     const std::string callee_name =
-        std::string(is_ift ? "__gm_aco_ift_callee_" : "__gm_aco_vft_callee_") +
-        std::to_string(loc) + "_" + std::to_string(call_idx);
+        std::string(callee_prefix) + std::to_string(loc) + "_" + std::to_string(call_idx);
     nir_function *callee = nir_function_create(b_.shader, callee_name.c_str());
     callee->is_exported = true;
     callee->is_entrypoint = false;
     callee->driver_attributes =
-        static_cast<uint32_t>(is_ift ? ACO_NIR_CALL_ABI_TRAVERSAL : ACO_NIR_CALL_ABI_RT_RECURSIVE) |
-        ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL;
+        static_cast<uint32_t>(is_ift ? GM_RT_CALL_ABI_TRAVERSAL : GM_RT_CALL_ABI_RECURSIVE) |
+        kGmRtCallFuncAttribDivergent;
 
     const unsigned num_params =
-        ACO_NIR_CALL_SYSTEM_ARG_COUNT + static_cast<unsigned>(call_args.size()) + (has_ret ? 1u : 0u);
+        kGmRtCallSysArgCount + static_cast<unsigned>(call_args.size()) + (has_ret ? 1u : 0u);
     callee->num_params = num_params;
     callee->params = static_cast<nir_parameter *>(
         rzalloc_array_size(b_.shader, num_params, sizeof(nir_parameter)));
 
-    callee->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].num_components = 1;
-    callee->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].bit_size = 64;
-    callee->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC].driver_attributes =
-        ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+    callee->params[kGmRtCallSysArgDivergentPc].num_components = 1;
+    callee->params[kGmRtCallSysArgDivergentPc].bit_size = 64;
+    callee->params[kGmRtCallSysArgDivergentPc].driver_attributes =
+        kGmRtCallParamAttribDiscardable;
 
-    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].num_components = 1;
-    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].bit_size = 64;
-    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].is_uniform = true;
-    callee->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC].driver_attributes =
-        ACO_NIR_PARAM_ATTRIB_DISCARDABLE;
+    callee->params[kGmRtCallSysArgUniformPc].num_components = 1;
+    callee->params[kGmRtCallSysArgUniformPc].bit_size = 64;
+    callee->params[kGmRtCallSysArgUniformPc].is_uniform = true;
+    callee->params[kGmRtCallSysArgUniformPc].driver_attributes =
+        kGmRtCallParamAttribDiscardable;
 
     for (size_t i = 0; i < call_args.size(); ++i) {
-        const unsigned pi = ACO_NIR_CALL_SYSTEM_ARG_COUNT + static_cast<unsigned>(i);
+        const unsigned pi = kGmRtCallSysArgCount + static_cast<unsigned>(i);
         callee->params[pi].num_components = call_args[i]->num_components;
         callee->params[pi].bit_size = call_args[i]->bit_size;
     }
     const unsigned ret_param_idx =
-        ACO_NIR_CALL_SYSTEM_ARG_COUNT + static_cast<unsigned>(call_args.size());
+        kGmRtCallSysArgCount + static_cast<unsigned>(call_args.size());
     if (has_ret) {
         callee->params[ret_param_idx].num_components = static_cast<uint8_t>(ret_nc);
         callee->params[ret_param_idx].bit_size = static_cast<uint8_t>(ret_bs);
@@ -645,6 +643,15 @@ bool AirToNirLowerer::lower_rt_indirect_fn_call(const PointerRef &fp,
     nir_def *masked_pc = nir_bcsel(&b_, can_call, code_va, nir_imm_int64(&b_, 0));
     nir_def *any_valid = nir_vote_any(&b_, 1, can_call);
 
+    nir_var_mode ret_tmp_mode = nir_var_function_temp;
+    (void)ret_tmp_mode;
+    nir_variable *ret_var = (!compiler_opts_.use_amd_rt_intrinsics && has_ret)
+        ? nir_local_variable_create(b_.impl, glsl_vector_or_scalar_type(ret_bs == 16 ? GLSL_TYPE_UINT16 : (ret_bs == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT), ret_nc), "rt_call_ret")
+        : nullptr;
+    if (ret_var) {
+        nir_store_var(&b_, ret_var, zero_ret, (1u << ret_nc) - 1u);
+    }
+
     nir_if *call_if = nir_push_if(&b_, any_valid);
     {
         nir_def *lane = nir_load_subgroup_invocation(&b_);
@@ -653,19 +660,23 @@ bool AirToNirLowerer::lower_rt_indirect_fn_call(const PointerRef &fp,
         nir_def *uniform_pc = nir_read_invocation(&b_, masked_pc, first_valid);
         nir_call_instr *call = nir_call_instr_create(b_.shader, callee);
         call->indirect_callee = nir_src_for_ssa(masked_pc);
-        call->params[ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC] = nir_src_for_ssa(masked_pc);
-        call->params[ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC] = nir_src_for_ssa(uniform_pc);
+        call->params[kGmRtCallSysArgDivergentPc] = nir_src_for_ssa(masked_pc);
+        call->params[kGmRtCallSysArgUniformPc] = nir_src_for_ssa(uniform_pc);
         for (size_t i = 0; i < call_args.size(); ++i) {
-            call->params[ACO_NIR_CALL_SYSTEM_ARG_COUNT + i] = nir_src_for_ssa(call_args[i]);
+            call->params[kGmRtCallSysArgCount + i] = nir_src_for_ssa(call_args[i]);
         }
         if (has_ret) {
-            call->params[ret_param_idx] = nir_src_for_ssa(zero_ret);
+            call->params[ret_param_idx] = ret_var
+                ? nir_src_for_ssa(&nir_build_deref_var(&b_, ret_var)->def)
+                : nir_src_for_ssa(zero_ret);
         }
         nir_builder_instr_insert(&b_, &call->instr);
         if (has_ret) {
-            called_ret = nir_load_return_param_amd(&b_, ret_nc, ret_bs,
-                                                   .call_idx = call_idx,
-                                                   .param_idx = ret_param_idx);
+            called_ret = ret_var
+                ? nir_load_var(&b_, ret_var)
+                : nir_load_return_param_amd(&b_, ret_nc, ret_bs,
+                                            .call_idx = call_idx,
+                                            .param_idx = ret_param_idx);
         }
     }
     nir_pop_if(&b_, call_if);
@@ -2153,9 +2164,11 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                     nir_def *base_off = ep.byte_offset ? as_u32(ep.byte_offset) : nir_imm_int(&b_, 0);
                     ep.byte_offset = nir_iadd_imm(&b_, base_off, static_cast<int>(lv * 4u));
                     AirVal elem{};
-                    elem.ssa = nir_rq_load_at_level_amdx(
-                        &b_, 1, 32, &rq->def, nir_imm_int(&b_, static_cast<int>(lv)),
-                        .committed = true, .ray_query_value = qv);
+                    elem.ssa = compiler_opts_.use_amd_rt_intrinsics
+                        ? nir_rq_load_at_level_amdx(
+                              &b_, 1, 32, &rq->def, nir_imm_int(&b_, static_cast<int>(lv)),
+                              .committed = true, .ray_query_value = qv)
+                        : nir_rq_load(&b_, 1, 32, &rq->def, .committed = true, .ray_query_value = qv);
                     if (!lower_store(ep, elem, 4u)) return false;
                     nir_pop_if(&b_, if_lv);
                 }
@@ -2504,9 +2517,11 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
             auto emit_iq_load_level = [&](nir_ray_query_value qv, nir_def *lvl_def) -> bool {
                 meta_.rt_uses_multi_level = true;
                 meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels, 2u);
-                nir_def *v = nir_rq_load_at_level_amdx(
-                    &b_, 1, 32, &rq->def, as_u32(lvl_def), .committed = committed,
-                    .ray_query_value = qv);
+                nir_def *v = compiler_opts_.use_amd_rt_intrinsics
+                    ? nir_rq_load_at_level_amdx(
+                          &b_, 1, 32, &rq->def, as_u32(lvl_def), .committed = committed,
+                          .ray_query_value = qv)
+                    : nir_rq_load(&b_, 1, 32, &rq->def, .committed = committed, .ray_query_value = qv);
                 out.ssa = cast_sysval_to_type(v, inst.type_id);
                 return true;
             };
@@ -2651,7 +2666,7 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
                                             col == 1u ? 1.0f : 0.0f,
                                             col == 2u ? 1.0f : 0.0f);
                     }
-                    if (use_level) {
+                    if (use_level && compiler_opts_.use_amd_rt_intrinsics) {
                         return nir_rq_load_at_level_amdx(
                             &b_, 3, 32, &rq->def, as_u32(args[1].ssa),
                             .column = col, .committed = committed, .ray_query_value = qv);
@@ -2816,10 +2831,13 @@ bool AirToNirLowerer::lower_rt_intrinsic(const std::string &name,
         }
         meta_.rt_uses_multi_level = true;
         meta_.rt_mlas_levels = std::max(meta_.rt_mlas_levels, 2u);
-        nir_def *v = nir_rq_load_at_level_amdx(
-            &b_, 1, 32, &rq->def, as_u32(args[1].ssa),
-            .committed = committed,
-            .ray_query_value = nir_ray_query_value_intersection_instance_id);
+        nir_def *v = compiler_opts_.use_amd_rt_intrinsics
+            ? nir_rq_load_at_level_amdx(
+                  &b_, 1, 32, &rq->def, as_u32(args[1].ssa),
+                  .committed = committed,
+                  .ray_query_value = nir_ray_query_value_intersection_instance_id)
+            : nir_rq_load(&b_, 1, 32, &rq->def, .committed = committed,
+                          .ray_query_value = nir_ray_query_value_intersection_instance_id);
         out.ssa = cast_sysval_to_type(v, inst.type_id);
         return true;
     }
