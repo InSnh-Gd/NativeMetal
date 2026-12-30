@@ -643,10 +643,8 @@ bool AirToNirLowerer::lower_rt_indirect_fn_call(const PointerRef &fp,
     nir_def *masked_pc = nir_bcsel(&b_, can_call, code_va, nir_imm_int64(&b_, 0));
     nir_def *any_valid = nir_vote_any(&b_, 1, can_call);
 
-    nir_var_mode ret_tmp_mode = nir_var_function_temp;
-    (void)ret_tmp_mode;
     nir_variable *ret_var = (!compiler_opts_.use_amd_rt_intrinsics && has_ret)
-        ? nir_local_variable_create(b_.impl, glsl_vector_or_scalar_type(ret_bs == 16 ? GLSL_TYPE_UINT16 : (ret_bs == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT), ret_nc), "rt_call_ret")
+        ? nir_local_variable_create(b_.impl, glsl_vector_type(ret_bs == 16 ? GLSL_TYPE_UINT16 : (ret_bs == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT), ret_nc), "rt_call_ret")
         : nullptr;
     if (ret_var) {
         nir_store_var(&b_, ret_var, zero_ret, (1u << ret_nc) - 1u);
