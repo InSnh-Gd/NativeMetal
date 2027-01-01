@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors
 #include "nm_air_to_nir_internal.h"
+#include "nm_compile_stack.h"
 #include "../nm_partial_threadgroup.h"
 
 namespace nm::air {
@@ -2850,6 +2851,8 @@ NmAirNirOutput lower_air_to_nir(const NmAirCompilerOptions &compiler_opts,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const NmAirLoweringOptions &opts) {
+    if (!on_compile_stack())
+        return with_compile_stack([&] { return lower_air_to_nir(compiler_opts, mod, entry, opts); });
     detail::AirToNirLowerer lowerer(compiler_opts, mod, entry, opts);
     return lowerer.run();
 }
