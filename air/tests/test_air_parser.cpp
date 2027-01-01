@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace nm::air;
@@ -287,7 +288,8 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
                                                  uint64_t kernel_type_override = 12u,
                                                  uint64_t constant_type = 4u,
                                                  uint32_t load_align_enc = 3u,
-                                                 bool add_quad_arg = false) {
+                                                 bool add_quad_arg = false,
+                                                 const char *group_size_attribute = nullptr) {
     BitWriter bw;
     bw.write_magic();
 
@@ -311,6 +313,28 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
     bw.emit_unabbrev(3u, 1u, {2u}); // MOD_VERSION = 2
     bw.emit_str_record(3u, 2u, "air64_v28-apple-macosx26.0.0"); // MOD_TRIPLE
     bw.emit_str_record(3u, 5u, "air.static_init");              // MOD_SECTIONNAME (1-based idx=1)
+
+    /* The attributes Apple's compiler writes for [[required_threads_per_threadgroup]]. */
+    if (group_size_attribute) {
+        auto groups = bw.enter_subblock(10u, 3u, 4u);
+        auto text = [](std::vector<uint64_t> &v, const char *t) {
+            for (; *t; ++t) v.push_back(static_cast<uint8_t>(*t));
+            v.push_back(0u);
+        };
+        std::vector<uint64_t> fn = {7u, 0xFFFFFFFFu, 0u, 18u, 1u, 41u, 5u, 3u};
+        text(fn, "no-builtins");
+        fn.push_back(4u); text(fn, "max-work-group-size"); text(fn, "64");
+        fn.push_back(4u); text(fn, "work-group-size"); text(fn, group_size_attribute);
+        std::vector<uint64_t> argument = {8u, 1u, 4u};
+        text(argument, "work-group-size"); text(argument, "2,2,2");
+        bw.emit_unabbrev(4u, 3u, fn);
+        bw.emit_unabbrev(4u, 3u, argument);
+        bw.exit_subblock(groups);
+        auto lists = bw.enter_subblock(9u, 3u, 4u);
+        bw.emit_unabbrev(4u, 2u, {8u});
+        bw.emit_unabbrev(4u, 2u, {8u, 7u});
+        bw.exit_subblock(lists);
+    }
 
     // TYPE_BLOCK_ID_NEW (id=17, abbrev_w=4)
     // Type IDs:
@@ -361,7 +385,8 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
     bw.emit_unabbrev(3u, 7u, {s_kmode.first, s_kmode.second, 4u, 0u | 2u | (0u << 2), 0u, 0u, 3u, 0u});
     // MOD_FUNCTION (code=8): [strtab_off, strtab_len, fn_ty, cc, isproto, linkage, paramattr, align, section]
     bw.emit_unabbrev(3u, 8u, {s_ctor.first, s_ctor.second, 11u, 0u, 0u, 0u, 0u, 0u, 1u});
-    bw.emit_unabbrev(3u, 8u, {s_kernel.first, s_kernel.second, kernel_type_override, 0u, 0u, 0u, 0u, 0u, 0u});
+    bw.emit_unabbrev(3u, 8u, {s_kernel.first, s_kernel.second, kernel_type_override, 0u, 0u, 0u,
+                              group_size_attribute ? 2u : 0u, 0u, 0u});
     bw.emit_unabbrev(3u, 8u, {s_simd_fn.first, s_simd_fn.second, 13u, 0u, 1u, 0u, 0u, 0u, 0u});
     if (add_mesh_entry) {
         bw.emit_unabbrev(3u, 8u, {s_mesh_fn.first, s_mesh_fn.second, 11u, 0u, 0u, 0u, 0u, 0u, 0u});
@@ -495,7 +520,9 @@ std::vector<uint8_t> build_synthetic_air_bitcode(bool add_simd_call,
         });
         const uint32_t m_outs = md_node({});
         const uint32_t m_ins = md_node({m_arg0, m_arg1});
-        const uint32_t m_reqd = md_node({md_str("air.reqd_workgroup_size"), m_i8, m_i8, m_i1});
+        const uint32_t m_reqd = group_size_attribute
+            ? md_node({md_str("air.max_work_group_size"), m_i8})
+            : md_node({md_str("air.reqd_workgroup_size"), m_i8, m_i8, m_i1});
         const uint32_t m_kentry = md_node({md_val(12u, 3u), m_outs, m_ins, m_reqd});
         md_named("air.kernel", {m_kentry});
 
@@ -667,6 +694,17 @@ void test_bitcode_and_metadata_extraction() {
     }
 
     // 2. Compute kernel with air.simd_sum call -> requires_simdgroup_32 == true
+    for (const auto &[text, x, y, z] : {std::tuple<const char *, uint32_t, uint32_t, uint32_t>{"8,4,2", 8u, 4u, 2u},
+                                        {"8,4", 0u, 0u, 0u}, {"0,4,2", 0u, 0u, 0u}, {"1024,2,1", 0u, 0u, 0u},
+                                        {"8,4,2,1", 0u, 0u, 0u}, {"", 0u, 0u, 0u}}) {
+        auto bc = build_synthetic_air_bitcode(false, false, false, false, 12u, 4u, 3u, false, text);
+        AirModule mod;
+        std::string err;
+        assert(parse_air_bitcode(bc.data(), bc.size(), mod, err) && parse_air_metadata(mod, err));
+        const auto &ep = mod.entries.at(0);
+        assert(ep.max_total_threads_per_threadgroup == 8u);
+        assert(ep.reqd_workgroup_size[0] == x && ep.reqd_workgroup_size[1] == y && ep.reqd_workgroup_size[2] == z);
+    }
     {
         auto bc = build_synthetic_air_bitcode(true, false, false, false);
         AirModule mod;

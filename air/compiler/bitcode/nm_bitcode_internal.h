@@ -9,6 +9,8 @@
 #include "nm_mtlb_parser.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <unordered_map>
@@ -424,8 +426,13 @@ private:
     bool parse_function_block(unsigned abbrev_w, size_t end_pos, std::string &err);
 
     bool parse_value_symtab_block(unsigned abbrev_w, size_t end_pos, std::string &err);
+    bool parse_attribute_group_block(unsigned abbrev_w, size_t end_pos, std::string &err);
+    bool parse_attribute_list_block(unsigned abbrev_w, size_t end_pos, std::string &err);
 
     bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err);
+
+    std::unordered_map<uint64_t, std::array<uint32_t, 3>> work_group_size_of_group_;
+    std::vector<std::array<uint32_t, 3>> work_group_size_of_list_;
 };
 
 } // namespace detail

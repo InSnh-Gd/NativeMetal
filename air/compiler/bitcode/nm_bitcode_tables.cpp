@@ -590,6 +590,59 @@ bool BitcodeParser::parse_value_symtab_block(unsigned abbrev_w, size_t end_pos, 
             err);
     }
 
+/* A group is [id, index, attributes...]. The only attribute read is "work-group-size" of the function itself. */
+bool BitcodeParser::parse_attribute_group_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        return walk_block(
+            BLK_PARAMATTR_GROUP, abbrev_w, end_pos,
+            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+            [&](const Record &rec, std::string &) {
+                constexpr uint64_t kEntryCode = 3u, kFunctionIndex = 0xFFFFFFFFu;
+                const auto &v = rec.vals;
+                if (rec.code != kEntryCode || v.size() < 2 || v[1] != kFunctionIndex) return true;
+                auto text = [&](size_t &i) {
+                    std::string s;
+                    for (; i < v.size() && v[i] != 0; ++i) s.push_back(static_cast<char>(v[i] & 0xFFu));
+                    ++i;
+                    return s;
+                };
+                for (size_t i = 2; i < v.size();) {
+                    const uint64_t kind = v[i++];
+                    if (kind == 0 || kind == 5) i += 1;      /* enum, type without a type */
+                    else if (kind == 1 || kind == 6) i += 2; /* integer, type */
+                    else if (kind == 3) text(i);
+                    else if (kind == 4) {
+                        const std::string key = text(i), value = text(i);
+                        std::array<uint32_t, 3> s = {0, 0, 0};
+                        char end = 0;
+                        if (key == "work-group-size" &&
+                            std::sscanf(value.c_str(), "%u,%u,%u%c", &s[0], &s[1], &s[2], &end) == 3 &&
+                            s[0] && s[1] && s[2] && s[0] <= 1024u && s[1] <= 1024u && s[2] <= 1024u &&
+                            s[0] * s[1] * s[2] <= 1024u)
+                            work_group_size_of_group_[v[0]] = s;
+                    } else break; /* a kind newer than this parser: its length is unknown */
+                }
+                return true;
+            },
+            err);
+    }
+
+/* Functions name a list of groups by its position, counted from 1. */
+bool BitcodeParser::parse_attribute_list_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        return walk_block(
+            BLK_PARAMATTR, abbrev_w, end_pos,
+            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+            [&](const Record &rec, std::string &) {
+                std::array<uint32_t, 3> size = {0, 0, 0};
+                for (uint64_t group : rec.vals) {
+                    const auto it = work_group_size_of_group_.find(group);
+                    if (it != work_group_size_of_group_.end()) size = it->second;
+                }
+                work_group_size_of_list_.push_back(size);
+                return true;
+            },
+            err);
+    }
+
 bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
         return walk_block(
             BLK_MODULE, abbrev_w, end_pos,
@@ -597,6 +650,10 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                 switch (sid) {
                     case BLK_BLOCKINFO:
                         return parse_blockinfo_block(saw, sub_end, e);
+                    case BLK_PARAMATTR_GROUP:
+                        return parse_attribute_group_block(saw, sub_end, e);
+                    case BLK_PARAMATTR:
+                        return parse_attribute_list_block(saw, sub_end, e);
                     case BLK_TYPE_NEW:
                         return parse_type_block(saw, sub_end, e);
                     case BLK_CONSTANTS:
@@ -608,7 +665,7 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                     case BLK_FUNCTION:
                         return parse_function_block(saw, sub_end, e);
                     default:
-                        // PARAMATTR, PARAMATTR_GROUP, METADATA_ATTACHMENT, USELIST
+                        // METADATA_ATTACHMENT, USELIST
                         return true;
                 }
             },
@@ -700,7 +757,7 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // cc
                         const bool is_proto = (idx < rec.vals.size()) && (rec.vals[idx++] != 0);
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // linkage
-                        (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // paramattr
+                        const uint64_t attributes = idx < rec.vals.size() ? rec.vals[idx++] : 0;
                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // align
                         const uint32_t sec_idx = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 0;
 
@@ -719,6 +776,8 @@ bool BitcodeParser::parse_module_block(unsigned abbrev_w, size_t end_pos, std::s
                         fn.func_type_id = fn_tid;
                         fn.ptr_type_id = ptr_tid;
                         fn.is_declaration = is_proto;
+                        if (attributes > 0 && attributes <= work_group_size_of_list_.size())
+                            fn.work_group_size = work_group_size_of_list_[attributes - 1];
                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
                             fn.section = mod_.sections[sec_idx - 1];
                         }

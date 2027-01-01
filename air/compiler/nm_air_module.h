@@ -2,6 +2,7 @@
 // Copyright (c) 2026, UniXNU contributors
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -162,6 +163,8 @@ struct AirFunction {
     uint32_t ptr_type_id = 0;
     bool is_declaration = true;
     std::string section;
+    /* [[required_threads_per_threadgroup]]: the function attribute "work-group-size"="x,y,z". */
+    std::array<uint32_t, 3> work_group_size = {0, 0, 0};
 
     std::vector<uint32_t> arg_value_ids;
     std::vector<uint32_t> arg_type_ids;

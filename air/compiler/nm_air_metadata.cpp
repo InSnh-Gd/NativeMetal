@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors
 #include "nm_air_metadata.h"
+#include <algorithm>
 #include <cstdio>
 
 #include <cstring>
@@ -761,6 +762,7 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
         ep.stage = stage;
         ep.func_val_id = fn->value_id;
         ep.func_name = fn->name;
+        if (stage == AirStage::Compute) std::copy_n(fn->work_group_size.begin(), 3, ep.reqd_workgroup_size);
 
         if (entry_md->operands.size() >= 2) {
             const AirMetadata *outs_md = get_md(mod, entry_md->operands[1]);
@@ -877,7 +879,8 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
                         ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
                     }
-                } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
+                } else if ((tag == "air.max_work_group_size" || tag == "air.max_total_threads_per_threadgroup") &&
+                           extra->operands.size() >= 2) {
                     uint64_t max_t = 0;
                     if (md_is_uint(mod, extra->operands[1], max_t) && max_t > 0 && max_t <= 1024) {
                         ep.max_total_threads_per_threadgroup = static_cast<uint32_t>(max_t);
