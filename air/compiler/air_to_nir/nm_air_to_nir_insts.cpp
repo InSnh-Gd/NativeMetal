@@ -739,7 +739,7 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 if (!vv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
                 if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
                     const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
-                    res.ssa = nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane);
+                    res.ssa = (lane < vv.ssa->num_components) ? nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane) : vv.ssa;
                 } else {
                     res.ssa = nir_vector_insert(&b_, vv.ssa, ev.ssa, as_u32(iv.ssa));
                 }
@@ -751,7 +751,34 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
                 nir_def *cmat1 = v1.is_cmat ? simd_matrix_lane(v1) : nullptr;
                 nir_def *cmat2 = v2.is_cmat ? simd_matrix_lane(v2) : nullptr;
-                if (!v1.ssa && !v1.is_agg && !cmat1) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
+                if (!v1.ssa && !(v1.is_agg && !v1.agg.empty()) && !cmat1) {
+                    v1.is_agg = false;
+                    v1.agg.clear();
+                    if (cmat2) {
+                        v1.is_cmat = true;
+                        v1.cmat_elem = v2.cmat_elem;
+                        v1.cmat_is_signed = v2.cmat_is_signed;
+                        v1.cmat_lane = nir_undef(&b_, 2u, cmat2->bit_size);
+                        cmat1 = v1.cmat_lane;
+                    } else if (v2.ssa) {
+                        v1.ssa = nir_undef(&b_, v2.ssa->num_components, v2.ssa->bit_size);
+                    } else if (v2.is_agg && !v2.agg.empty()) {
+                        v1.is_agg = true;
+                        v1.agg.reserve(v2.agg.size());
+                        for (const auto &el : v2.agg) {
+                            AirVal uv;
+                            uv.type_id = el.type_id;
+                            uv.ssa = el.ssa ? nir_undef(&b_, el.ssa->num_components, el.ssa->bit_size)
+                                            : nir_undef(&b_, 1, 32);
+                            v1.agg.push_back(std::move(uv));
+                        }
+                    } else {
+                        uint32_t unc = 4, ubs = 32;
+                        bool ufp = false;
+                        get_vec_info(inst.type_id, unc, ubs, ufp);
+                        v1.ssa = nir_undef(&b_, std::max<uint32_t>(1u, std::min<uint32_t>(unc, 4u)), ubs);
+                    }
+                }
                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
                 const uint32_t n1 = v1.is_cmat ? 64u
                                     : v1.is_agg ? static_cast<uint32_t>(v1.agg.size())
@@ -830,6 +857,10 @@ bool AirToNirLowerer::lower_non_term_inst(const AirFunction &fn, const AirInst &
                         res.agg.push_back(std::move(lv));
                     }
                 } else {
+                    if (out_n == 0u || out_n > 16u || !nir_num_components_valid(out_n)) {
+                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                    "ShuffleVector vector of " + std::to_string(out_n) + " elements");
+                    }
                     nir_def *lanes[16];
                     for (uint32_t i = 0; i < out_n; ++i) {
                         lanes[i] = pick_lane(i);

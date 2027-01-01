@@ -1310,6 +1310,33 @@ private:
         return nir_atomic_op_iadd;
     }
 
+    template <typename Emit>
+    bool lower_nullable_atomic(const PointerRef &ptr, nir_def *value, nir_def *&out_def, Emit emit) {
+        PointerRef live = ptr;
+        live.null_tex_cond = nullptr;
+        bool const_null = false;
+        if (eval_const_bool(ptr.null_tex_cond, const_null)) {
+            if (const_null) {
+                out_def = nir_imm_zero(&b_, value ? value->num_components : 1u, value ? value->bit_size : 32u);
+                return true;
+            }
+            return emit(live, out_def);
+        }
+        nir_def *old = nullptr;
+        ++dynamic_cf_depth_;
+        nir_if *nif = nir_push_if(&b_, nir_inot(&b_, ptr.null_tex_cond));
+        const bool ok = emit(live, old);
+        nir_push_else(&b_, nif);
+        nir_def *zero = nir_imm_zero(&b_, value ? value->num_components : 1u, value ? value->bit_size : 32u);
+        nir_pop_if(&b_, nif);
+        --dynamic_cf_depth_;
+        if (!ok || !old) return false;
+        out_def = nir_if_phi(&b_, old, zero);
+        return true;
+    }
+
+    bool private_atomic_type(uint32_t &tid, uint32_t bits, bool fp);
+
     bool lower_atomic_rmw(const PointerRef &ptr,
                           nir_atomic_op aop,
                           nir_def *val,
@@ -1323,6 +1350,10 @@ private:
                               bool force_local,
                               nir_def *&out_def,
                               enum gl_access_qualifier extra_access = ACCESS_COHERENT);
+
+    nir_def *tex_base_size(const PointerRef &p, enum glsl_sampler_dim dim, bool is_array);
+    nir_def *round_gather_coord(nir_def *coord, const PointerRef &tex, const PointerRef &smp,
+                                enum glsl_sampler_dim dim, bool is_array, uint32_t spatial);
 
     bool lower_texture_call(const std::string &name,
                             const AirInst &inst,

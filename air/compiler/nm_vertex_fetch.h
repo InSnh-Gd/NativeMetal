@@ -87,7 +87,8 @@ vertex_encoding(NmVertexFormat fmt)
 
 inline nir_def *
 emit_vertex_format_load_vec4(nir_builder &b, NmVertexFormat fmt, nir_def *addr,
-                             uint32_t align_mul = 1u, uint32_t align_offset = 0u)
+                             uint32_t align_mul = 1u, uint32_t align_offset = 0u,
+                             bool convert_int_to_float = false)
 {
    /* Never mark vertex buffer loads ACCESS_CAN_REORDER/ACCESS_NON_WRITEABLE so
     * GPU-written vertex buffers (e.g. compute skinning) remain coherent via VMEM. */
@@ -100,8 +101,8 @@ emit_vertex_format_load_vec4(nir_builder &b, NmVertexFormat fmt, nir_def *addr,
                                    .access = vmem_acc, .align_mul = align_mul,
                                    .align_offset = align_offset);
       switch (enc.kind) {
-      case VertexKind::Uint: v = nir_u2u32(&b, v); break;
-      case VertexKind::Sint: v = nir_i2i32(&b, v); break;
+      case VertexKind::Uint: v = convert_int_to_float ? nir_u2f32(&b, v) : nir_u2u32(&b, v); break;
+      case VertexKind::Sint: v = convert_int_to_float ? nir_i2f32(&b, v) : nir_i2i32(&b, v); break;
       case VertexKind::Float: v = nir_f2f32(&b, v); break;
       case VertexKind::Unorm:
          v = nir_fmul_imm(&b, nir_u2f32(&b, v), enc.bits == 8 ? 1.0f / 255 : 1.0f / 65535);
@@ -115,10 +116,11 @@ emit_vertex_format_load_vec4(nir_builder &b, NmVertexFormat fmt, nir_def *addr,
       if (enc.components == 4)
          return v;
       nir_def *zero = nir_imm_int(&b, 0);
+      const bool int_out = enc.integer() && !convert_int_to_float;
       return nir_vec4(&b, nir_channel(&b, v, 0),
                       enc.components >= 2 ? nir_channel(&b, v, 1) : zero,
                       enc.components >= 3 ? nir_channel(&b, v, 2) : zero,
-                      enc.integer() ? nir_imm_int(&b, 1) : nir_imm_float(&b, 1.0f));
+                      int_out ? nir_imm_int(&b, 1) : nir_imm_float(&b, 1.0f));
    }
 
    switch (fmt) {
@@ -179,7 +181,7 @@ vertex_fetch_alignment(uint32_t offset, uint32_t stride, bool dynamic_stride,
 inline nir_def *
 emit_bounded_vertex_fetch(nir_builder &b, NmVertexFormat fmt, nir_def *buf_va, nir_def *buf_len,
                           nir_def *byte_off64, uint32_t align_mul = 1u,
-                          uint32_t align_offset = 0u)
+                          uint32_t align_offset = 0u, bool convert_int_to_float = false)
 {
    const VertexEncoding enc = vertex_encoding(fmt);
    const uint32_t elem_bytes = enc.components * enc.bits / 8;
@@ -191,9 +193,10 @@ emit_bounded_vertex_fetch(nir_builder &b, NmVertexFormat fmt, nir_def *buf_va, n
    nir_if *bounds_if = nir_push_if(&b, in_bounds);
    nir_def *loaded_v4 =
        emit_vertex_format_load_vec4(b, fmt, nir_iadd(&b, buf_va, byte_off64),
-                                    align_mul, align_offset);
+                                    align_mul, align_offset, convert_int_to_float);
    nir_push_else(&b, bounds_if);
-   nir_def *fallback_v4 = enc.integer()
+   const bool int_out = enc.integer() && !convert_int_to_float;
+   nir_def *fallback_v4 = int_out
                               ? nir_imm_ivec4(&b, 0, 0, 0, 1)
                               : nir_vec4(&b, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.0f),
                                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));

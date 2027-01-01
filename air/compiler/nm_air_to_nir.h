@@ -382,6 +382,7 @@ struct NmAirLoweringOptions {
     bool bindless = true;
     bool fs_desc_set_1 = false;
     bool single_sample = false;
+    bool round_gather_coords = false; /* Add 1/(512*size) to non-cube tg4 coords to match Apple GPU gather rounding */
     bool tier2_argbuf = false;
     bool partial_threadgroups = false;
     /* With partial_threadgroups: the same code also runs whole grids and indirect dispatches,

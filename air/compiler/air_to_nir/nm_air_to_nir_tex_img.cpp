@@ -473,7 +473,30 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
 
         // 1. Write texture -> image_store / bindless_image_store
         if (starts_with(name, "air.write_texture_")) {
-            if (args.size() < 3 || !args[1].ssa || !args[2].ssa) {
+            auto coerce_write_ssa = [&](const AirVal &av) -> nir_def * {
+                if (av.ssa) return av.ssa;
+                if (av.is_agg && !av.agg.empty()) {
+                    nir_def *lanes[4] = {};
+                    uint32_t cnt = 0;
+                    uint32_t bs = 0;
+                    for (const auto &el : av.agg) {
+                        if (!el.ssa) continue;
+                        if (bs == 0u) bs = el.ssa->bit_size;
+                        else if (el.ssa->bit_size != bs) return nullptr;
+                        for (uint32_t c = 0; c < el.ssa->num_components && cnt < 4u; ++c) {
+                            lanes[cnt++] = (el.ssa->num_components == 1u) ? el.ssa : nir_channel(&b_, el.ssa, c);
+                        }
+                    }
+                    if (cnt == 1u) return lanes[0];
+                    if (cnt > 1u) return nir_vec(&b_, lanes, cnt);
+                }
+                return nullptr;
+            };
+            nir_def *arg1_ssa = args.size() >= 2 ? coerce_write_ssa(args[1]) : nullptr;
+            nir_def *arg2_ssa = args.size() >= 3 ? coerce_write_ssa(args[2]) : nullptr;
+            nir_def *arg3_ssa = args.size() >= 4 ? coerce_write_ssa(args[3]) : nullptr;
+            nir_def *arg4_ssa = args.size() >= 5 ? coerce_write_ssa(args[4]) : nullptr;
+            if (args.size() < 3 || !arg1_ssa || !arg2_ssa) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed write args");
             }
             // Metal write_texture args:
@@ -483,42 +506,42 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             //   2d_ms     : (tex, coord[, array_idx], color, sample_idx)
             const bool is_ms_write = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
             const bool is_cube_write = (dim == GLSL_SAMPLER_DIM_CUBE);
-            nir_def *coord = args[1].ssa;
+            nir_def *coord = arg1_ssa;
             nir_def *color = nullptr;
             nir_def *lod = nir_imm_int(&b_, 0);
             nir_def *sample_idx = nir_imm_int(&b_, 0);
             size_t color_arg_idx = 2u;
             if (is_cube_write && is_array && args.size() >= 5 &&
-                args[2].ssa && args[3].ssa && args[4].ssa && args[2].ssa->num_components == 1) {
+                arg2_ssa && arg3_ssa && arg4_ssa && arg2_ssa->num_components == 1) {
                 nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
                 nir_def *cy = as_u32(coord->num_components > 1 ? nir_channel(&b_, coord, 1) : nir_imm_int(&b_, 0));
-                nir_def *face = as_u32(args[2].ssa);
-                nir_def *slice = as_u32(args[3].ssa);
+                nir_def *face = as_u32(arg2_ssa);
+                nir_def *slice = as_u32(arg3_ssa);
                 nir_def *layer = nir_iadd(&b_, face, nir_imul_imm(&b_, slice, 6));
                 nir_def *lanes[4] = {cx, cy, layer, nir_imm_int(&b_, 0)};
                 coord = nir_vec(&b_, lanes, 4);
                 color_arg_idx = 4u;
-                color = args[4].ssa;
+                color = arg4_ssa;
                 if (args.size() >= 6 && args[5].ssa) lod = as_u32(args[5].ssa);
             } else if (is_cube_write && !is_array && args.size() >= 4 &&
-                       args[2].ssa && args[3].ssa && args[2].ssa->num_components == 1) {
+                       arg2_ssa && arg3_ssa && arg2_ssa->num_components == 1) {
                 nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
                 nir_def *cy = as_u32(coord->num_components > 1 ? nir_channel(&b_, coord, 1) : nir_imm_int(&b_, 0));
-                nir_def *face = as_u32(args[2].ssa);
+                nir_def *face = as_u32(arg2_ssa);
                 nir_def *lanes[4] = {cx, cy, face, nir_imm_int(&b_, 0)};
                 coord = nir_vec(&b_, lanes, 4);
                 color_arg_idx = 3u;
-                color = args[3].ssa;
+                color = arg3_ssa;
                 if (args.size() >= 5 && args[4].ssa) lod = as_u32(args[4].ssa);
-            } else if (is_array && args.size() >= 4 && args[2].ssa && args[3].ssa) {
+            } else if (is_array && args.size() >= 4 && arg2_ssa && arg3_ssa) {
                 nir_def *lanes[4];
                 for (uint32_t i = 0; i < ccomps - 1; ++i) {
                     lanes[i] = as_u32(nir_channel(&b_, coord, std::min<uint32_t>(i, coord->num_components - 1u)));
                 }
-                lanes[ccomps - 1] = as_u32(args[2].ssa);
+                lanes[ccomps - 1] = as_u32(arg2_ssa);
                 coord = nir_vec(&b_, lanes, ccomps);
                 color_arg_idx = 3u;
-                color = args[3].ssa;
+                color = arg3_ssa;
                 if (args.size() >= 5 && args[4].ssa) {
                     if (is_ms_write) sample_idx = as_u32(args[4].ssa);
                     else lod = as_u32(args[4].ssa);
@@ -526,7 +549,7 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             } else {
                 coord = resize_vec(as_u32(coord), 4);
                 color_arg_idx = 2u;
-                color = args[2].ssa;
+                color = arg2_ssa;
                 if (args.size() >= 4 && args[3].ssa) {
                     if (is_ms_write) sample_idx = as_u32(args[3].ssa);
                     else lod = as_u32(args[3].ssa);
@@ -537,8 +560,17 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
             if (lod->num_components != 1) lod = nir_channel(&b_, lod, 0);
             if (sample_idx->num_components != 1) sample_idx = nir_channel(&b_, sample_idx, 0);
 
-            nir_alu_type store_src_type = nir_alu_type_for(args[color_arg_idx].type_id);
-            if (!is_fp_type(args[color_arg_idx].type_id) && contains(name, ".s.")) {
+            uint32_t color_tid = args[color_arg_idx].type_id;
+            if (!args[color_arg_idx].ssa && args[color_arg_idx].is_agg) {
+                for (const auto &el : args[color_arg_idx].agg) {
+                    if (el.ssa) {
+                        color_tid = el.type_id;
+                        break;
+                    }
+                }
+            }
+            nir_alu_type store_src_type = nir_alu_type_for(color_tid);
+            if (!is_fp_type(color_tid) && contains(name, ".s.")) {
                 store_src_type = static_cast<nir_alu_type>(nir_type_int | color->bit_size);
             }
             const enum glsl_sampler_dim store_dim =
@@ -1278,6 +1310,9 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                 lanes[spatial_c] = arr;
                 coord = nir_vec(&b_, lanes, ccomps);
             }
+            if (is_gather && opts_.round_gather_coords && dim != GLSL_SAMPLER_DIM_CUBE) {
+                coord = round_gather_coord(coord, stex_ptr, smp_ptr, dim, is_array, spatial_c);
+            }
             nir_def *cmp_val = nullptr;
             if (is_compare && ai < args.size() && args[ai].ssa && is_fp_type(args[ai].type_id)) {
                 cmp_val = args[ai++].ssa;
@@ -1702,6 +1737,50 @@ bool AirToNirLowerer::lower_imageblock_call(const std::string &name, const AirIn
     nir_pop_loop(&b_, x.first);
     nir_pop_loop(&b_, y.first);
     return true;
+}
+
+nir_def *AirToNirLowerer::tex_base_size(const PointerRef &p, enum glsl_sampler_dim dim, bool is_array) {
+    nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 2u : 1u);
+    tex->op = nir_texop_txs;
+    tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS) ? GLSL_SAMPLER_DIM_2D : dim;
+    tex->is_array = is_array;
+    tex->dest_type = nir_type_uint32;
+    unsigned si = 0;
+    if (opts_.bindless) {
+        tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(p));
+    } else {
+        tex->texture_index = p.metal_index;
+    }
+    tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+    nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+    nir_builder_instr_insert(&b_, &tex->instr);
+    return &tex->def;
+}
+
+// Apple GPUs round gather coordinates to the nearest 1/256 texel before selecting the 2x2 footprint
+// (transition at 1/512 texel below the centre). Adding 1/512 texel (divided by texture size for
+// normalized coordinates) prevents 1-ULP interpolation drift from shifting the 2x2 gather window.
+nir_def *AirToNirLowerer::round_gather_coord(nir_def *coord, const PointerRef &tex, const PointerRef &smp,
+                                             enum glsl_sampler_dim dim, bool is_array, uint32_t spatial) {
+    bool pixels = false;
+    if (smp.kind == PtrKind::InlineSampler) {
+        for (const auto &si : meta_.inline_samplers) {
+            pixels = pixels || (si.desc_slot == smp.desc_slot && si.unnormalized_coords);
+        }
+    }
+    nir_def *size = pixels ? nullptr : tex_base_size(tex, dim, is_array);
+    nir_def *lanes[4];
+    const uint32_t n = std::min<uint32_t>(coord->num_components, 4u);
+    for (uint32_t i = 0; i < n; ++i) {
+        lanes[i] = nir_channel(&b_, coord, i);
+        if (i >= spatial) continue;
+        nir_def *step = nir_imm_float(&b_, 1.0f / 512.0f);
+        if (size && i < size->num_components) {
+            step = nir_fdiv(&b_, step, nir_u2f32(&b_, nir_umax_imm(&b_, nir_channel(&b_, size, i), 1)));
+        }
+        lanes[i] = nir_fadd(&b_, lanes[i], step);
+    }
+    return (n == 1u) ? lanes[0] : nir_vec(&b_, lanes, n);
 }
 
 } // namespace detail
