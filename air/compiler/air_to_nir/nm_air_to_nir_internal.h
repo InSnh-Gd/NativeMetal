@@ -690,6 +690,12 @@ private:
     std::unordered_map<const nir_variable *, std::vector<uint32_t>> const_global_shadow_;
     std::unordered_map<const nir_variable *, std::unordered_map<uint64_t, LocalPtrSlot>> local_alloca_ptrs_;
     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
+    /* Thread variables whose address is kept as data in another thread variable. */
+    std::vector<PointerRef> thread_ptr_bases_;
+    /* Number of bases known at the first load from each variable. */
+    std::unordered_map<const nir_variable *, size_t> thread_ptr_loads_;
+    /* Inline samplers inside a constant global: byte offset and value id of the sampler global. */
+    std::unordered_map<const nir_variable *, std::vector<std::pair<uint32_t, uint32_t>>> const_global_samplers_;
     std::unordered_set<const AirModule *> initialized_mods_;
     std::unordered_set<uint64_t> recorded_bindings_;
     bool module_has_device_writes_ = true;
@@ -995,6 +1001,11 @@ private:
     PointerRef load_local_ptr_slot(const LocalPtrSlot &lps, uint32_t ptid);
 
     bool store_local_ptr_slot(LocalPtrSlot &lps, const PointerRef &p, nir_def *cond);
+    bool keeps_thread_ptrs_as_data(const PointerRef &p) const;
+    bool add_thread_ptr_bases(const std::vector<PointerRef> &bases);
+    bool store_thread_ptr(const PointerRef &dst, const PointerRef &p, bool &handled);
+    PointerRef load_thread_ptr(const PointerRef &src, uint32_t ptid);
+    PointerRef load_const_global_sampler(const PointerRef &p, uint32_t ptid);
 
     nir_def *eval_ptr_null_flag_rec(const PointerRef &p) {
         if (p.null_tex_cond) return p.null_tex_cond;
@@ -1152,7 +1163,21 @@ private:
         if (p.kind == PtrKind::GlobalAddr) {
             return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
         }
+        if (p.kind == PtrKind::Selected)
+            return make_bindless_handle_dynamic(stage_desc_set(), inline_sampler_slot(p));
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
+    }
+
+    /* True for a choice between inline samplers only. */
+    static bool selects_inline_samplers(const PointerRef &p) {
+        if (p.kind == PtrKind::InlineSampler) return true;
+        return p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false &&
+               selects_inline_samplers(*p.sel_true) && selects_inline_samplers(*p.sel_false);
+    }
+
+    nir_def *inline_sampler_slot(const PointerRef &p) {
+        if (p.kind != PtrKind::Selected) return nir_imm_int(&b_, static_cast<int>(p.desc_slot));
+        return nir_bcsel(&b_, p.sel_cond, inline_sampler_slot(*p.sel_true), inline_sampler_slot(*p.sel_false));
     }
 
     static void parse_tex_dim_from_intrinsic(const std::string &name, uint32_t &dim, bool &is_array);
@@ -1225,7 +1250,9 @@ private:
 
     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv);
 
-    void flatten_const_to_words(const AirConstant &c, std::vector<uint32_t> &words, uint32_t byte_off) const;
+    void flatten_const_to_words(const AirConstant &c, std::vector<uint32_t> &words, uint32_t byte_off,
+                                std::vector<std::pair<uint32_t, uint32_t>> *samplers = nullptr) const;
+    bool is_inline_sampler_global(uint32_t val_id, const AirGlobalVar &gv) const;
 
     std::unordered_map<uint32_t, AirVal> empty_map_;
 

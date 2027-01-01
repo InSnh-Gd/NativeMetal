@@ -384,6 +384,9 @@ struct NmAirLoweringOptions {
     bool single_sample = false;
     bool tier2_argbuf = false;
     bool partial_threadgroups = false;
+    /* With partial_threadgroups: the same code also runs whole grids and indirect dispatches,
+     * whose grid size in the stage table is 0. The threadgroup size must keep its shape. */
+    bool serves_any_grid = false;
     bool dynamic_workgroup_size = false; /* ICB: runtime tg size + stage-table tail guard */
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};

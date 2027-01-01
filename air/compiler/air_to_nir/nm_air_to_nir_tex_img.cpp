@@ -390,7 +390,10 @@ bool AirToNirLowerer::lower_texture_call(const std::string &name, const AirInst 
                                       starts_with(name, "air.calculate_clamped_lod_") ||
                                       starts_with(name, "air.calculate_unclamped_lod_");
         if (uses_sampler_arg) {
-            if (!dispatch_selected_arg(1u, handled_sel)) return false;
+            /* One access with a chosen descriptor, not one access for each sampler. */
+            if (opts_.bindless && args.size() > 1u && args[1].is_ptr && selects_inline_samplers(args[1].ptr))
+                handled_sel = false;
+            else if (!dispatch_selected_arg(1u, handled_sel)) return false;
             if (handled_sel) return true;
         }
 

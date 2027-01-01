@@ -142,6 +142,13 @@ bool AirToNirLowerer::lower_function(const AirFunction &fn, std::unordered_map<u
             nir_variable *lvar = vit->second.ptr.local_var;
             const uint64_t akey = pre_alloca_key(vit->second.ptr);
             const bool has_dyn = (pre_alloca.has_dyn_store.count(akey) != 0u);
+            if (auto ait = pre_alloca.all_summaries.find(akey);
+                ait != pre_alloca.all_summaries.end() && keeps_thread_ptrs_as_data(vit->second.ptr)) {
+                std::vector<PointerRef> bases;
+                for (const auto &b : ait->second.bases)
+                    if (b.kind == PtrKind::LocalAlloca && b.local_var && !is_synth_local_alloca(b)) bases.push_back(b);
+                if (!add_thread_ptr_bases(bases)) return false;
+            }
             auto seed_slot = [&](uint64_t bo, const PrePtrSummary &sum) -> bool {
                 if (sum.bases.empty() && !sum.maybe_null) return true;
                 LocalPtrSlot &lps = local_alloca_ptrs_[lvar][bo];

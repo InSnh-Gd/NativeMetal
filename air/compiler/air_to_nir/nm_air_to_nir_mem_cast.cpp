@@ -608,6 +608,20 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
             const uint32_t ptid = cur_mod_->types[res_tid].elem_type;
             auto vit = local_alloca_ptrs_.find(ptr.local_var);
             uint64_t bo = 0;
+            if (cur_mod_->types[res_tid].addr_space == 0u && keeps_thread_ptrs_as_data(ptr)) {
+                /* Pointers to other storage, such as a ray query, still have a slot. */
+                bool other_storage = false;
+                if (vit != local_alloca_ptrs_.end() && eval_const_u64(off, bo)) {
+                    if (auto oit = vit->second.find(bo); oit != vit->second.end())
+                        for (const auto &base : oit->second.bases) other_storage |= base.kind != PtrKind::LocalAlloca;
+                }
+                if (!other_storage) {
+                    if (!add_thread_ptr_bases({ptr})) return false;
+                    out.is_ptr = true;
+                    out.ptr = load_thread_ptr(ptr, ptid);
+                    return true;
+                }
+            }
             if (eval_const_u64(off, bo)) {
                 if (vit != local_alloca_ptrs_.end()) {
                     auto oit = vit->second.find(bo);
@@ -1002,6 +1016,11 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                 idx.align_offset = 0;
                 nir_def *pair = _nir_build_load_shared(&b_, 2, 32, sh_off, idx);
                 va64 = nir_pack_64_2x32(&b_, pair);
+            }
+            if (ptr.kind == PtrKind::ConstGlobalData && const_global_samplers_.count(ptr.local_var)) {
+                out.is_ptr = true;
+                out.ptr = load_const_global_sampler(ptr, cur_mod_->types[res_tid].elem_type);
+                return status_ == NM_AIR_OK;
             }
             /* An os_log object holds the keys of its strings. */
             if (ptr.kind == PtrKind::ConstGlobalData && module_logs()) {
@@ -1622,6 +1641,11 @@ bool AirToNirLowerer::lower_store(const PointerRef &ptr, const AirVal &val, uint
             return ok;
         }
         if (val.is_ptr && ptr.kind == PtrKind::LocalAlloca && ptr.local_var) {
+            bool handled = false;
+            if (val.type_id < cur_mod_->types.size() && cur_mod_->types[val.type_id].kind == TypeKind::Pointer &&
+                cur_mod_->types[val.type_id].addr_space == 0u && !store_thread_ptr(ptr, val.ptr, handled))
+                return false;
+            if (handled) return true;
             nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
             uint64_t bo = 0;
             if (eval_const_u64(off, bo)) {

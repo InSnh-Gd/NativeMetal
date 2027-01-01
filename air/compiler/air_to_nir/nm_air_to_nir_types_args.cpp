@@ -303,6 +303,99 @@ bool AirToNirLowerer::store_local_ptr_slot(LocalPtrSlot &lps, const PointerRef &
         return true;
     }
 
+/* A large thread variable without pointer members in its type, such as a struct with untyped
+ * closure storage, can hold a pointer at any offset. There are too many offsets for one slot each,
+ * so the pointer is stored in the variable itself: byte offset, then base index + 1 (0 is null). */
+bool AirToNirLowerer::keeps_thread_ptrs_as_data(const PointerRef &p) const {
+        if (p.kind != PtrKind::LocalAlloca || !p.local_var || p.local_is_scalar_or_vec || p.local_is_typed_array ||
+            matrix_arrays_.count(p.local_var) || !glsl_type_is_array(p.local_var->type))
+            return false;
+        if (auto it = local_alloca_ptr_offsets_.find(p.local_var);
+            it != local_alloca_ptr_offsets_.end() && !it->second.empty())
+            return false;
+        return glsl_get_length(p.local_var->type) > 128u;
+    }
+
+bool AirToNirLowerer::add_thread_ptr_bases(const std::vector<PointerRef> &bases) {
+        for (const auto &base : bases) {
+            if (!collect_ptr_active_bases(base, thread_ptr_bases_))
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "too many thread variables have their address stored");
+        }
+        return true;
+    }
+
+bool AirToNirLowerer::store_thread_ptr(const PointerRef &dst, const PointerRef &p, bool &handled) {
+        handled = false;
+        std::vector<PointerRef> bases;
+        if (!keeps_thread_ptrs_as_data(dst) || !collect_ptr_active_bases(p, bases)) return true;
+        for (const auto &base : bases)
+            if (base.kind != PtrKind::LocalAlloca || !base.local_var) return true;
+        if (bases.empty() && p.kind != PtrKind::Invalid) return true;
+        handled = true;
+        if (!add_thread_ptr_bases(bases)) return false;
+        if (auto it = thread_ptr_loads_.find(dst.local_var); it != thread_ptr_loads_.end()) {
+            /* In a loop, an earlier load can read this pointer, so it must know the base. */
+            std::vector<PointerRef> known(thread_ptr_bases_.begin(), thread_ptr_bases_.begin() + it->second);
+            for (const auto &base : bases)
+                if (!collect_ptr_active_bases(base, known) || known.size() != it->second)
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "thread pointer stored after a load that may read it");
+        }
+        nir_def *id = nir_imm_int(&b_, 0);
+        if (!bases.empty()) {
+            if (!resolve_ptr_base_id_rec(p, thread_ptr_bases_, id)) return false;
+            id = nir_bcsel(&b_, eval_ptr_null_flag_rec(p), nir_imm_int(&b_, 0), nir_iadd_imm(&b_, id, 1));
+        }
+        nir_def *widx = nir_ushr_imm(&b_, dst.byte_offset ? dst.byte_offset : nir_imm_int(&b_, 0), 2);
+        nir_def *words[2] = {p.byte_offset ? p.byte_offset : nir_imm_int(&b_, 0), id};
+        for (int i = 0; i < 2; ++i)
+            nir_store_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, dst.local_var),
+                                                       nir_iadd_imm(&b_, widx, i)), words[i], 1u);
+        return true;
+    }
+
+PointerRef AirToNirLowerer::load_thread_ptr(const PointerRef &src, uint32_t ptid) {
+        thread_ptr_loads_.emplace(src.local_var, thread_ptr_bases_.size());
+        nir_def *widx = nir_ushr_imm(&b_, src.byte_offset ? src.byte_offset : nir_imm_int(&b_, 0), 2);
+        nir_def *words[2];
+        for (int i = 0; i < 2; ++i)
+            words[i] = nir_load_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, src.local_var),
+                                                                 nir_iadd_imm(&b_, widx, i)));
+        PointerRef p = thread_ptr_bases_.size() == 1u
+                           ? thread_ptr_bases_[0]
+                           : build_selected_ptr_tree_rec(thread_ptr_bases_, 0u, thread_ptr_bases_.size(),
+                                                         nir_iadd_imm(&b_, words[1], -1), words[0], ptid);
+        p.byte_offset = words[0];
+        p.pointee_tid = ptid;
+        p.null_tex_cond = nir_ieq_imm(&b_, words[1], 0);
+        return p;
+    }
+
+PointerRef AirToNirLowerer::load_const_global_sampler(const PointerRef &p, uint32_t ptid) {
+        const auto &samplers = const_global_samplers_.at(p.local_var);
+        nir_def *off = p.byte_offset ? p.byte_offset : nir_imm_int(&b_, 0);
+        auto leaf = [&](size_t i) -> PointerRef {
+            const AirGlobalVar *gv = cur_mod_->lookup_global(samplers[i].second);
+            if (!gv) return PointerRef{};
+            PointerRef sampler = materialize_global_ptr(samplers[i].second, *gv);
+            sampler.pointee_tid = ptid;
+            return sampler;
+        };
+        uint64_t bo = 0;
+        if (eval_const_u64(off, bo)) {
+            for (size_t i = 0; i < samplers.size(); ++i)
+                if (samplers[i].first == bo) return leaf(i);
+            return PointerRef{};
+        }
+        auto tree = [&](auto &self, size_t lo, size_t hi) -> PointerRef {
+            if (lo + 1u >= hi) return leaf(lo);
+            const size_t mid = lo + (hi - lo) / 2u;
+            nir_def *cond = nir_ult(&b_, off, nir_imm_intN_t(&b_, samplers[mid].first, off->bit_size));
+            PointerRef lhs = self(self, lo, mid), rhs = self(self, mid, hi);
+            return combine_selected_ptrs(cond, lhs, rhs, ptid);
+        };
+        return tree(tree, 0u, samplers.size());
+    }
+
 bool AirToNirLowerer::resolve_ptr_base_id_rec(const PointerRef &p, const std::vector<PointerRef> &bases, nir_def *&out_id) {
         if (p.kind == PtrKind::Invalid || (p.kind == PtrKind::Texture && p.is_null_tex)) {
             out_id = nir_imm_int(&b_, 0);
@@ -1339,6 +1432,37 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), tid);
                 break;
             }
+            case AirArgKind::DispatchThreadsPerThreadgroup:
+            case AirArgKind::DispatchSimdgroupsPerThreadgroup:
+            case AirArgKind::DispatchQuadgroupsPerThreadgroup: {
+                // load_workgroup_size answers the size of a threadgroup the grid cuts short.
+                nir_def *size;
+                if (opts_.dynamic_workgroup_size) {
+                    uses_buffer_va_table_ = true;
+                    meta_.uses_stage_table = true;
+                    struct _nir_load_ubo_indices idx{};
+                    idx.align_mul = 4u;
+                    idx.range = kNmStageTableTotalBytes;
+                    size = _nir_build_load_ubo(
+                        &b_, 3, 32, make_bindless_handle(stage_desc_set(), kNmStageTableSlot),
+                        nir_imm_int(&b_, static_cast<int>(kNmStageTableLocalSizeBase)), idx);
+                } else if (b_.shader->info.workgroup_size_variable) {
+                    size = nir_load_workgroup_size(&b_);
+                } else {
+                    const uint16_t *fixed = b_.shader->info.workgroup_size;
+                    size = nir_imm_ivec3(&b_, fixed[0], fixed[1], fixed[2]);
+                }
+                if (arg.kind != AirArgKind::DispatchThreadsPerThreadgroup) {
+                    const bool quads = arg.kind == AirArgKind::DispatchQuadgroupsPerThreadgroup;
+                    nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, size, 0), nir_channel(&b_, size, 1)),
+                                          nir_channel(&b_, size, 2));
+                    size = nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, quads ? 3 : 31), quads ? 2 : 5);
+                    meta_.uses_subgroups = true;
+                    meta_.requires_simdgroup_32 |= !quads;
+                }
+                av.ssa = cast_sysval_to_type(size, tid);
+                break;
+            }
             case AirArgKind::StageInputOrigin:
             case AirArgKind::StageInputSize: {
                 nir_def *words[3];
@@ -1363,7 +1487,7 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                     idx.range = kNmStageTableTotalBytes;
                     nir_def *tbl_grid = _nir_build_load_ubo(
                         &b_, 3, 32, tbl, nir_imm_int(&b_, static_cast<int>(kNmStageTableGridSizeBase)), idx);
-                    if (opts_.partial_threadgroups || opts_.dynamic_workgroup_size) {
+                    if ((opts_.partial_threadgroups && !opts_.serves_any_grid) || opts_.dynamic_workgroup_size) {
                         grid_sz = tbl_grid;
                     } else {
                         nir_def *uniform_grid = nir_imul(&b_, nir_load_num_workgroups(&b_),

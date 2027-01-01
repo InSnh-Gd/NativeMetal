@@ -249,6 +249,9 @@ enum class AirArgKind : uint8_t {
     QuadgroupIndexInThreadgroup,
     ThreadsPerQuadgroup,
     QuadgroupsPerThreadgroup,
+    DispatchThreadsPerThreadgroup, // of a whole threadgroup, also in one the grid cuts short
+    DispatchSimdgroupsPerThreadgroup,
+    DispatchQuadgroupsPerThreadgroup,
     GridSize,
     StageInputOrigin,
     StageInputSize,

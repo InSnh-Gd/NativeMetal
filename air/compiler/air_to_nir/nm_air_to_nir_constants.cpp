@@ -1443,6 +1443,10 @@ AirVal AirToNirLowerer::materialize_constant(const AirFunction &fn, const AirCon
         return make_zero_val(c.type_id);
     }
 
+bool AirToNirLowerer::is_inline_sampler_global(uint32_t val_id, const AirGlobalVar &gv) const {
+        return cur_mod_->inline_sampler_global_idx.count(val_id) || starts_with(gv.name, "__air_sampler_state");
+    }
+
 PointerRef AirToNirLowerer::materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
         if (fc_it != cur_mod_->global_to_fc_index.end()) {
@@ -1460,10 +1464,7 @@ PointerRef AirToNirLowerer::materialize_global_ptr(uint32_t val_id, const AirGlo
             return pr;
         }
         // Inline constexpr sampler global (@__air_sampler_state* from !air.sampler_states)
-        auto sit = cur_mod_->inline_sampler_global_idx.find(val_id);
-        const bool is_inline_smp = (sit != cur_mod_->inline_sampler_global_idx.end()) ||
-                                   starts_with(gv.name, "__air_sampler_state");
-        if (is_inline_smp) {
+        if (is_inline_sampler_global(val_id, gv)) {
             // Decode Apple AIR [2 x i64] constexpr sampler bitfield first, then deduplicate and
             // allocate dense stage-wide bindless slots [176..191] across main + linked/stitched modules
             // so separate AIR modules never collide on slot 176 or wrap modulo 16!
@@ -1734,8 +1735,13 @@ PointerRef AirToNirLowerer::materialize_global_ptr(uint32_t val_id, const AirGlo
                 fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "global initializer value is missing");
                 return pr;
             }
-            flatten_const_to_words(*ic, words, 0);
+            std::vector<std::pair<uint32_t, uint32_t>> samplers;
+            flatten_const_to_words(*ic, words, 0, &samplers);
             if (status_ != NM_AIR_OK) return pr;
+            if (!samplers.empty()) {
+                std::sort(samplers.begin(), samplers.end());
+                const_global_samplers_[var] = std::move(samplers);
+            }
             nir_cursor saved = b_.cursor;
             b_.cursor = nir_before_impl(b_.impl);
             for (uint32_t wi = 0; wi < nwords; ++wi) {
@@ -1749,7 +1755,8 @@ PointerRef AirToNirLowerer::materialize_global_ptr(uint32_t val_id, const AirGlo
         return pr;
     }
 
-void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<uint32_t> &words, uint32_t byte_off) const {
+void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<uint32_t> &words, uint32_t byte_off,
+                                             std::vector<std::pair<uint32_t, uint32_t>> *samplers) const {
         if (c.kind == ValueKind::ConstNull || c.kind == ValueKind::ConstUndef || c.kind == ValueKind::ConstPoison) {
             return;
         }
@@ -1773,6 +1780,25 @@ void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<u
                 words[bidx / 4u] |= static_cast<uint32_t>(bytes[i])
                                     << ((bidx % 4u) * 8u);
             }
+        };
+        /* A sampler is a pointer to its own global: note the place, there are no bytes to write. */
+        auto add_samplers = [&](uint32_t value_id, uint32_t at) {
+            if (!samplers) return false;
+            uint32_t id = value_id;
+            while (!cur_mod_->lookup_global(id)) {
+                const AirConstant *cast = cur_mod_->lookup_constant(nullptr, id);
+                if (!cast || cast->kind != ValueKind::ConstExprCast || cast->elems.size() != 1u) break;
+                id = cast->elems[0];
+            }
+            if (const AirGlobalVar *gv = cur_mod_->lookup_global(id)) {
+                if (!is_inline_sampler_global(id, *gv)) return false;
+                samplers->push_back({at, id});
+                return true;
+            }
+            const AirConstant *ec = cur_mod_->lookup_constant(nullptr, value_id);
+            if (!ec || ec->kind != ValueKind::ConstAggregate) return false;
+            flatten_const_to_words(*ec, words, at, samplers);
+            return true;
         };
         const AirType &t = cur_mod_->types[c.type_id];
         if (c.kind == ValueKind::ConstInt || c.kind == ValueKind::ConstFloat) {
@@ -1798,6 +1824,10 @@ void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<u
                         write_bytes(at, &key, sizeof(key));
                         continue;
                     }
+                    if (add_samplers(c.elems[i], at)) {
+                        if (status_ != NM_AIR_OK) return;
+                        continue;
+                    }
                     const AirConstant *ec = cur_mod_->lookup_constant(nullptr, c.elems[i]);
                     if (!ec || !flatten_const_expr(*cur_mod_, nullptr, *ec, at, words, 0)) {
                         const uint32_t fsz = cur_mod_->type_size_bytes(t.fields[i]);
@@ -1809,8 +1839,12 @@ void AirToNirLowerer::flatten_const_to_words(const AirConstant &c, std::vector<u
             } else {
                 const uint32_t esz = cur_mod_->type_size_bytes(t.elem_type);
                 for (size_t i = 0; i < c.elems.size(); ++i) {
-                    const AirConstant *ec = cur_mod_->lookup_constant(nullptr, c.elems[i]);
                     const uint32_t at = byte_off + static_cast<uint32_t>(i) * esz;
+                    if (add_samplers(c.elems[i], at)) {
+                        if (status_ != NM_AIR_OK) return;
+                        continue;
+                    }
+                    const AirConstant *ec = cur_mod_->lookup_constant(nullptr, c.elems[i]);
                     if (!ec || !flatten_const_expr(*cur_mod_, nullptr, *ec, at, words, 0)) {
                         clear_range(at, esz);
                         report_failure("aggregate member could not be flattened");
